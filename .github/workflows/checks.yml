@@ -53,7 +53,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Packaged whai.exe --help exited with code $LASTEXITCODE."
           }
-          & $cliExecutable --db (Join-Path $checkDirectory 'cli-smoke.db') mcp doctor --json | Out-Null
+          & $cliExecutable --json --db (Join-Path $checkDirectory 'cli-smoke.db') mcp doctor | Out-Null
           if ($LASTEXITCODE -ne 0) {
             throw "Packaged whai.exe mcp doctor exited with code $LASTEXITCODE."
           }
