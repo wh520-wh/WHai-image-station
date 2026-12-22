@@ -43,6 +43,7 @@ from src.managers.task_chain_manager import TaskChainManager
 from src.mcp.installer import (
     detect_agents,
     doctor_mcp,
+    install_cli_to_path,
     install_companion_skill,
     install_mcp_for_agents,
     list_skill_targets,
@@ -1598,6 +1599,23 @@ class StudioBridge(QObject):
                 self.message.emit(f"MCP 自检通过（协议 {report.get('protocol_version')}，{len(report.get('tools', []))} 个工具就绪）。", False)
             else:
                 self.message.emit("MCP 自检失败：" + str(report.get("error", "")), True)
+
+        self.launch(run(), done)
+
+    @Slot()
+    def installCliToPath(self):
+        if self._state["aiBusy"]:
+            return
+        self.update(aiBusy=True)
+
+        async def run():
+            try:
+                return await asyncio.to_thread(install_cli_to_path)
+            finally:
+                self.update(aiBusy=False)
+
+        def done(res):
+            self.message.emit(str(res.get("message", "已更新全局 whai 命令。")), not res.get("success", False))
 
         self.launch(run(), done)
 

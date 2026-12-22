@@ -241,6 +241,7 @@ def ensure_cli_shim(*, home_dir: Path | None = None) -> str:
         root_escaped = _escape_cmd_value(str(project_root))
         if getattr(sys, "frozen", False):
             content = f'@echo off\r\nchcp 65001 >nul\r\nset "PYTHONUTF8=1"\r\n"{cmd_escaped}" %*\r\n'
+            sh_content = f'#!/usr/bin/env sh\nexport PYTHONUTF8=1\nexec "{cmd.replace(chr(92), "/")}" "$@"\n'
         else:
             content = (
                 "@echo off\r\n"
@@ -249,7 +250,17 @@ def ensure_cli_shim(*, home_dir: Path | None = None) -> str:
                 f'set "PYTHONPATH={root_escaped}"\r\n'
                 f'"{cmd_escaped}" -m src.cli.main %*\r\n'
             )
+            cmd_posix = cmd.replace("\\", "/")
+            root_posix = str(project_root).replace("\\", "/")
+            sh_content = (
+                "#!/usr/bin/env sh\n"
+                "export PYTHONUTF8=1\n"
+                f'export PYTHONPATH="{root_posix}"\n'
+                f'exec "{cmd_posix}" -m src.cli.main "$@"\n'
+            )
         _atomic_write_text(shim, content)
+        # Also write a POSIX wrapper so Git Bash / MSYS2 users can invoke `whai` directly.
+        _atomic_write_text(bin_dir / "whai", sh_content)
         return str(shim)
 
     shim = bin_dir / "whai"
@@ -266,6 +277,109 @@ def ensure_cli_shim(*, home_dir: Path | None = None) -> str:
     except OSError:
         pass
     return str(shim)
+
+
+def _normalize_path_entry(entry: str) -> str:
+    cleaned = entry.strip().strip('"').rstrip("\\/")
+    return cleaned.lower() if os.name == "nt" else cleaned
+
+
+def _read_windows_user_path() -> str:
+    if os.name != "nt":
+        return ""
+    import winreg  # type: ignore[import-not-found]
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, "Path")
+            return str(val or "")
+    except FileNotFoundError:
+        return ""
+
+
+def _write_windows_user_path(new_path: str) -> None:
+    if os.name != "nt":
+        return
+    import ctypes
+    import winreg  # type: ignore[import-not-found]
+
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, "Path", 0, winreg.REG_EXPAND_SZ, new_path)
+    try:
+        # Notify Windows shell so newly opened CMD / PowerShell windows see `whai` immediately.
+        ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 2000, None)
+    except Exception:
+        pass
+
+
+def get_cli_path_status(*, home_dir: Path | None = None) -> dict[str, Any]:
+    """Check whether `~/.imageMaker/bin` shim exists and is registered on PATH."""
+    home = home_dir or _default_home()
+    bin_dir = home / ".imageMaker" / "bin"
+    shim = bin_dir / ("whai.cmd" if os.name == "nt" else "whai")
+    target_norm = _normalize_path_entry(str(bin_dir))
+
+    process_entries = [_normalize_path_entry(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p.strip()]
+    user_entries = (
+        [_normalize_path_entry(p) for p in _read_windows_user_path().split(";") if p.strip()]
+        if os.name == "nt" and home_dir is None
+        else []
+    )
+    in_path = target_norm in process_entries or target_norm in user_entries
+    return {
+        "bin_dir": str(bin_dir),
+        "shim_path": str(shim),
+        "shim_exists": shim.is_file(),
+        "in_path": in_path,
+    }
+
+
+def install_cli_to_path(*, home_dir: Path | None = None, update_env: bool = True) -> dict[str, Any]:
+    """Generate the `whai` CLI shim and register `~/.imageMaker/bin` on User PATH."""
+    home = home_dir or _default_home()
+    shim_path = ensure_cli_shim(home_dir=home)
+    bin_dir = str(Path(shim_path).parent)
+    target_norm = _normalize_path_entry(bin_dir)
+
+    if os.name == "nt":
+        if not update_env:
+            return {
+                "success": True,
+                "shim_path": shim_path,
+                "bin_dir": bin_dir,
+                "already_in_path": False,
+                "message": f"已生成启动器 {shim_path}（未修改系统注册表）。",
+            }
+        raw_user_path = _read_windows_user_path()
+        parts = [p.strip() for p in raw_user_path.split(";") if p.strip()]
+        if any(_normalize_path_entry(p) == target_norm for p in parts):
+            return {
+                "success": True,
+                "shim_path": shim_path,
+                "bin_dir": bin_dir,
+                "already_in_path": True,
+                "message": f"启动器已刷新，{bin_dir} 已在用户 PATH 中，任意目录可直接运行 `whai`。",
+            }
+        parts.append(bin_dir)
+        _write_windows_user_path(";".join(parts))
+        return {
+            "success": True,
+            "shim_path": shim_path,
+            "bin_dir": bin_dir,
+            "already_in_path": False,
+            "message": f"已将 {bin_dir} 注册到用户 PATH！新开 CMD / PowerShell 在任意目录输入 `whai` 即可使用。",
+        }
+
+    # POSIX: keep `~/.imageMaker/bin/whai` ready and report shell rc export line.
+    export_line = f'export PATH="{bin_dir}:$PATH"'
+    return {
+        "success": True,
+        "shim_path": shim_path,
+        "bin_dir": bin_dir,
+        "already_in_path": target_norm in [_normalize_path_entry(p) for p in os.environ.get("PATH", "").split(os.pathsep)],
+        "export_line": export_line,
+        "message": f"已生成启动器 {shim_path}。若尚未加入 PATH，请将 `{export_line}` 加入 ~/.bashrc 或 ~/.zshrc。",
+    }
 
 
 def _backup_file(path: Path, *, home: Path, agent_id: str) -> str | None:

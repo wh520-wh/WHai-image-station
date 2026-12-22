@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from src.cli.local_output import copy_edited_to_dir, copy_generated_to_dir, parse_inline_reference
 from src.config import constants, encryption
 from src.config.providers import INTERFACE_LABELS, PROVIDER_PRESETS, make_preset, model_capabilities
 from src.config.utils import parse_json_dict
@@ -302,11 +303,22 @@ async def _cmd_gen(args) -> int:
         if not isinstance(parsed_extra, dict):
             raise ValueError("--extra-body 必须是 JSON 对象（例如 '{\"watermark\": false}'）。")
         extra_body = parsed_extra
+
+    cwd = Path.cwd()
+    prompt_text = args.prompt
+    ref_image = args.reference or ""
+    if not ref_image:
+        prompt_text, inline_ref = parse_inline_reference(prompt_text, cwd=cwd)
+        if inline_ref:
+            ref_image = inline_ref
+    if not prompt_text.strip():
+        raise ValueError("提示词不能为空。")
+
     db = await open_database(args.db)
     try:
         result = await generate_image(
             db,
-            prompt=args.prompt,
+            prompt=prompt_text,
             source=args.source or "",
             model=args.model or "",
             size=args.size or "",
@@ -314,23 +326,47 @@ async def _cmd_gen(args) -> int:
             n=args.n,
             seed=args.seed,
             negative_prompt=args.negative_prompt or "",
-            reference_image=args.reference or "",
+            reference_image=ref_image,
             output_format=args.output_format,
             transparent=args.transparent,
             extra_body=extra_body,
             output_path=args.output or "",
             origin="cli",
         )
-        _print_result(
-            result,
-            args.json,
-            lambda r: (
-                f"生成成功！共 {r['count']} 张 | 节点: {r['source_name']} / {r['model_display_name']} | 耗时: {r['duration_ms']}ms\n"
-                + "\n".join(f"  -> {p}" for p in r["output_paths"])
-                if r["success"]
-                else f"生成失败：{r['error']}"
-            ),
-        )
+        local_paths: list[str] = []
+        local_warn = ""
+        if result["success"] and not args.output and not args.no_local:
+            target_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else cwd
+            local_paths, local_warn = copy_generated_to_dir(
+                result["output_paths"],
+                target_dir,
+                prompt_text,
+                fallback_ext=args.output_format,
+            )
+            result["local_output_paths"] = local_paths
+            if local_warn:
+                result["local_warning"] = local_warn
+
+        def _fmt_gen(r: dict[str, Any]) -> str:
+            if not r["success"]:
+                return f"生成失败：{r['error']}"
+            shown = r.get("local_output_paths") or r["output_paths"]
+            lines = [
+                f"生成成功！共 {r['count']} 张 | 节点: {r['source_name']} / {r['model_display_name']} | 耗时: {r['duration_ms']}ms"
+            ]
+            for p in shown:
+                try:
+                    rel = Path(p).resolve().relative_to(cwd.resolve())
+                    lines.append(f"  -> ./{rel.as_posix()}")
+                except Exception:
+                    lines.append(f"  -> {p}")
+            if r.get("local_output_paths"):
+                lines.append("  （已同步归档至桌面作品库）")
+            if r.get("local_warning"):
+                lines.append(f"  提示：{r['local_warning']}")
+            return "\n".join(lines)
+
+        _print_result(result, args.json, _fmt_gen)
         return 0 if result["success"] else 1
     finally:
         from src.adapters import get_all_adapters
@@ -347,6 +383,7 @@ async def _cmd_edit(args) -> int:
         if len(parts) != 4:
             raise ValueError("--crop 需要 4 个 0..1 浮点数，例如 0.1,0.1,0.9,0.9")
         crop = parts
+    cwd = Path.cwd()
     db = await open_database(args.db)
     try:
         result = await edit_local_image(
@@ -361,11 +398,35 @@ async def _cmd_edit(args) -> int:
             output_path=args.output or "",
             origin="cli",
         )
-        _print_result(
-            result,
-            args.json,
-            lambda r: f"处理完成（{r['operation']}）: {r['width']}x{r['height']} {r['format']} ({r['size_text']})\n  -> {r['output_path']}",
-        )
+        local_path = ""
+        local_warn = ""
+        if not args.output and not args.no_local:
+            target_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else cwd
+            local_path, local_warn = copy_edited_to_dir(
+                result["output_path"], target_dir, args.input, args.operation
+            )
+            if local_path:
+                result["local_output_path"] = local_path
+            if local_warn:
+                result["local_warning"] = local_warn
+
+        def _fmt_edit(r: dict[str, Any]) -> str:
+            shown = r.get("local_output_path") or r["output_path"]
+            try:
+                shown_disp = f"./{Path(shown).resolve().relative_to(cwd.resolve()).as_posix()}"
+            except Exception:
+                shown_disp = shown
+            lines = [
+                f"处理完成（{r['operation']}）: {r['width']}x{r['height']} {r['format']} ({r['size_text']})",
+                f"  -> {shown_disp}",
+            ]
+            if r.get("local_output_path"):
+                lines.append("  （已同步归档至桌面作品库）")
+            if r.get("local_warning"):
+                lines.append(f"  提示：{r['local_warning']}")
+            return "\n".join(lines)
+
+        _print_result(result, args.json, _fmt_edit)
         return 0
     finally:
         await db.close()
@@ -565,8 +626,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_models.add_argument("--configured-only", action="store_true", help="仅显示已配置就绪的模型")
 
     # gen
-    p_gen = sub.add_parser("gen", help="文生图 / 参考图编辑（自动同步到桌面端作品库）")
-    p_gen.add_argument("prompt", help="画面描述提示词")
+    p_gen = sub.add_parser("gen", help="文生图 / 参考图编辑（默认落盘到当前文件夹并同步桌面作品库；也可直接运行 whai \"提示词\"）")
+    p_gen.add_argument("prompt", help="画面描述提示词（支持行内 @./图片.png 引用参考图）")
     p_gen.add_argument("-s", "--source", default="", help="来源 ID 或名称")
     p_gen.add_argument("-m", "--model", default="", help="模型 ID 或显示名称")
     p_gen.add_argument("--size", default="", help="尺寸或画幅，如 1024x1024 或 16:9")
@@ -578,7 +639,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--format", dest="output_format", default="png", choices=["png", "jpeg", "webp"])
     p_gen.add_argument("--transparent", action="store_true", help="透明背景（支持 PNG/WebP）")
     p_gen.add_argument("--extra-body", default="", help="额外透传给中转站的 JSON 对象")
-    p_gen.add_argument("-o", "--output", default="", help="额外复制结果到指定路径")
+    p_gen.add_argument("-o", "--output", default="", help="指定完整输出文件路径（不再生成默认关键词时间戳文件）")
+    p_gen.add_argument("--out-dir", default="", help="指定本地输出文件夹（默认当前工作目录）")
+    p_gen.add_argument("--no-local", action="store_true", help="仅归档到作品库，不额外复制到当前目录")
 
     # edit
     p_edit = sub.add_parser("edit", help="离线本地图片处理（格式转换/缩放/压缩/裁切/旋转，零 API 费用）")
@@ -589,7 +652,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_edit.add_argument("--quality", type=int, default=85, help="压缩品质（1-100）")
     p_edit.add_argument("--crop", default="", help="裁切相对坐标 left,top,right,bottom（0..1）")
     p_edit.add_argument("--rotation", type=int, default=90, choices=[90, 180, 270], help="顺时针旋转角度")
-    p_edit.add_argument("-o", "--output", default="", help="额外复制结果到指定路径")
+    p_edit.add_argument("-o", "--output", default="", help="指定完整输出文件路径")
+    p_edit.add_argument("--out-dir", default="", help="指定本地输出文件夹（默认当前工作目录）")
+    p_edit.add_argument("--no-local", action="store_true", help="仅归档到作品库，不额外复制到当前目录")
 
     # gallery
     p_gal = sub.add_parser("gallery", help="检索作品库历史记录")
@@ -624,18 +689,133 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk_inst = skill_sub.add_parser("install", help="一键安装配套 Skill 到本机已检测的 Agent Skill 目录")
     p_sk_inst.add_argument("targets", nargs="*", help="指定 Skill 目标 ID（留空则安装到所有已检测目录）")
 
+    # setup / install-cli / ui
+    sub.add_parser("setup", help="运行交互式配置引导（节点 / 自动发现 / MCP / 全局 PATH）")
+    p_inst_cli = sub.add_parser("install-cli", help="将 whai 注册到用户 PATH，在任意目录直接输入 whai 即可运行")
+    p_inst_cli.add_argument("--status", action="store_true", help="仅查看当前全局命令注册状态")
+    sub.add_parser("ui", help="在后台启动 WHai 桌面端界面")
+
     return parser
+
+
+KNOWN_SUBCOMMANDS = frozenset(
+    {"node", "models", "gen", "edit", "gallery", "stats", "mcp", "skill", "setup", "install-cli", "ui"}
+)
+
+_GEN_SHORTCUT_FLAGS = frozenset(
+    {
+        "-s",
+        "--source",
+        "-m",
+        "--model",
+        "--size",
+        "--quality",
+        "-n",
+        "--seed",
+        "--negative-prompt",
+        "-r",
+        "--reference",
+        "--format",
+        "--transparent",
+        "--extra-body",
+        "-o",
+        "--output",
+        "--out-dir",
+        "--no-local",
+    }
+)
+
+
+def _rewrite_shortcut_argv(raw_argv: list[str]) -> list[str]:
+    """Allow `whai \"prompt\"` and `whai -r ./a.png \"prompt\"` without explicitly typing `gen`."""
+    idx = 0
+    while idx < len(raw_argv):
+        tok = raw_argv[idx]
+        if tok == "--json":
+            idx += 1
+            continue
+        if tok == "--db":
+            idx += 2
+            continue
+        if tok.startswith("--db="):
+            idx += 1
+            continue
+        break
+
+    if idx >= len(raw_argv):
+        return raw_argv
+
+    first = raw_argv[idx]
+    if first in ("-h", "--help") or first in KNOWN_SUBCOMMANDS:
+        return raw_argv
+
+    flag_name = first.split("=", 1)[0]
+    if not first.startswith("-") or flag_name in _GEN_SHORTCUT_FLAGS:
+        return [*raw_argv[:idx], "gen", *raw_argv[idx:]]
+    return raw_argv
 
 
 def main(argv: list[str] | None = None) -> int:
     _configure_stdio_utf8()
     parser = build_parser()
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    rewritten = _rewrite_shortcut_argv(raw_argv)
+    args = parser.parse_args(rewritten)
+
     if not args.command:
+        # Interactive TTY -> enter Claude-Code-style TUI/REPL (with first-run Setup Wizard).
+        if not args.json and sys.stdin.isatty() and sys.stdout.isatty():
+            from src.cli.repl import run_interactive_cli
+
+            try:
+                return asyncio.run(run_interactive_cli(db_path=args.db))
+            except KeyboardInterrupt:
+                return 130
+
+        # Non-TTY piped stdin -> allow `echo "prompt" | whai`
+        if argv is None and not sys.stdin.isatty():
+            try:
+                piped = sys.stdin.read().strip()
+            except OSError:
+                piped = ""
+            if piped:
+                piped_args = parser.parse_args([*raw_argv, "gen", piped])
+                try:
+                    return asyncio.run(_cmd_gen(piped_args))
+                except Exception as exc:
+                    return _print_error(str(exc) or exc.__class__.__name__, getattr(piped_args, "json", False))
+
         parser.print_help()
         return 0
 
     try:
+        if args.command == "setup":
+            from src.cli.repl import run_interactive_cli
+
+            return asyncio.run(run_interactive_cli(db_path=args.db, force_setup=True))
+        if args.command == "install-cli":
+            from src.mcp.installer import get_cli_path_status, install_cli_to_path
+
+            if args.status:
+                status = get_cli_path_status()
+                _print_result(
+                    status,
+                    args.json,
+                    lambda s: (
+                        f"启动器: {s['shim_path']} ({'存在' if s['shim_exists'] else '未生成'})\n"
+                        f"PATH 状态: {'已注册，可在任意目录直接运行 whai' if s['in_path'] else '尚未注册，运行 `whai install-cli` 一键注册'}"
+                    ),
+                )
+                return 0
+            res = install_cli_to_path()
+            _print_result(res, args.json, lambda r: str(r["message"]))
+            return 0 if res.get("success") else 1
+        if args.command == "ui":
+            from src.cli.repl import launch_desktop_gui
+
+            launched = launch_desktop_gui()
+            _print_result({"success": True, "command": launched}, args.json, lambda r: f"已启动桌面端：{r['command']}")
+            return 0
         if args.command == "node":
             handlers = {
                 "list": _cmd_node_list,

@@ -57,6 +57,11 @@ Item {
         }
         MenuSeparator {}
         MenuItem {
+            text: "注册全局 whai 命令到 PATH"
+            enabled: !s.aiBusy
+            onTriggered: studio.installCliToPath()
+        }
+        MenuItem {
             text: "仅安装 / 更新配套 Skill"
             enabled: !s.aiBusy
             onTriggered: studio.installCompanionSkills()

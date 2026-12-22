@@ -60,49 +60,85 @@ python3 -m venv .venv
 | `comfyui` | `comfyui` | `http://127.0.0.1:8188` | 本地或局域网 ComfyUI 工作流（无需 API Key） |
 | 自定义来源 | `custom` | 任意完整 URL | 按 OpenAI 图像请求格式直连自定义端点 |
 
-## 命令行使用 (`whai`)
+## 命令行交互工作台 (`whai`)
 
-所有子命令支持全局参数 `--json`（严格 JSON 输出，便于脚本和 AI 解析）与 `--db <path>`（默认与桌面端共享 `~/.imageMaker/data.db`）。
+注册全局命令后，你可以在**任意文件夹**打开 CMD / PowerShell / Git Bash，像使用 `claude` 一样直接输入 `whai` 进入交互式生图工作台，生成的图片会自动保存到**当前文件夹**（带关键词与时间戳命名，绝不覆盖已有文件），同时自动归档进桌面作品库。
 
-### 节点管理、自动发现与 Node Profile
+### 1. 注册全局 `whai` 命令（一次性）
 
 ```powershell
-# 查看节点与可用模型
+# 源码运行（或便携版目录内运行 .\whai.exe install-cli）
+.\.venv\Scripts\python.exe -m src.cli.main install-cli
+
+# 查看注册状态
+whai install-cli --status
+```
+
+> 也可在桌面端 **「AI 接入 → 工具 → 注册全局 whai 命令到 PATH」** 一键完成。注册后**新开一个终端窗口**，即可在任意目录直接输入 `whai`。
+
+### 2. 任意目录直接运行 `whai`（引导 + 轻 TUI 交互模式）
+
+```powershell
+cd D:\my-project\assets
+whai
+```
+
+- **初次打开引导**：若本机还没有已配置的生图节点，会自动进入配置引导（支持一键接入 New-API / One-API 中转站并自动发现模型、导入 `whai://node/v1/...` 分享码、官方源或本地 ComfyUI，并可顺手一键接入本机 AI Agent）。随时可用 `whai setup` 或 `/setup` 重新运行。
+- **交互式生图工作台**：带实时底部状态栏、上下键历史记录、`/` 斜杠指令补全与 `@` 本地图片补全：
+  - **直接输入描述回车**即生图，文件自动落在当前目录（例如 `./whai_极简北欧风咖啡杯_20261222_173509.png`）
+  - **行内参考图**：输入 `@./sketch.png 把背景换成清晨雪山`，单次自动带上参考图编辑
+
+常用斜杠指令：
+
+| 指令 | 作用 |
+| --- | --- |
+| `/model [编号或ID]` | 查看或切换当前默认来源与模型 |
+| `/size 16:9` · `/quality 2K` · `/n 2` | 调整尺寸、质量/分辨率与单次生成张数 |
+| `/format webp` · `/transparent on` | 切换输出格式与透明背景 |
+| `/ref ./a.png` · `/ref clear` | 挂载或清除持续生效的参考图（支持本地路径或 URL） |
+| `/edit ./a.png resize 1280 webp` | 离线零费用修图（`resize` / `convert` / `compress` / `rotate` / `crop`） |
+| `/out ./img` · `/local off` | 切换当前会话输出子目录，或关闭本地落盘仅存作品库 |
+| `/open` · `/ui` | 用系统看图器打开刚生成的图 / 后台呼起桌面端界面 |
+| `/nodes` · `/mcp` · `/stats` · `/history` | 查看节点、管理 Agent MCP 接入、查看统计与历史 |
+| `/setup` · `/help` · `/exit` | 重新配置引导 / 查看帮助 / 退出（`Ctrl+D` 也可退出） |
+
+### 3. 一句话快捷生图与自动化子命令
+
+不用进交互模式，也可以在任意目录直接用一句话出图（无需输入 `gen` 子命令；所有子命令均支持全局 `--json` 严格 JSON 输出与 `--db <path>`）：
+
+```powershell
+# 一句话直接生图（默认保存到当前目录 whai_<关键词>_<时间戳>.png，同时归档桌面作品库）
+whai "极简北欧风咖啡杯产品摄影，柔和自然光"
+whai --size 16:9 -n 2 "清晨高山木屋日出"
+
+# 一句话参考图编辑（支持 @./图片 行内引用或 -r 参数）
+whai "@./hero.png 将背景替换为清晨雪山露台，保留主体"
+whai -r ./hero.png -o ./hero_edit.png "换成极简白底影棚光"
+
+# 仅归档到作品库、不在当前目录生成副本
+whai --no-local "测试提示词"
+
+# 离线本地图片处理（零 API 费用，同样默认输出到当前目录）
+whai edit ./hero.png --op resize --format WEBP --edge 1280 --quality 85
+whai edit ./hero.png --op crop --crop 0.1,0.1,0.9,0.9 -o ./hero_crop.png
+
+# 节点管理、自动发现与 Node Profile（支持 JSON 文件或单行 whai://node/v1/... 分享码）
 whai node list
 whai models --configured-only
-
-# 添加中转站或本地 ComfyUI 预置并加密保存密钥
 whai node add-preset new_api_images --name "MyRelay" --base-url "https://your-relay.example.com/v1"
 whai node set-key "MyRelay" "your-api-key-here"
-
-# 只读自动发现远端图像模型并写入节点（不发付费生图请求）
 whai node discover "MyRelay" --apply
-
-# 导入 / 导出脱敏 Node Profile（支持 JSON 文件或单行 whai://node/v1/... 分享码）
 whai node export --nodes "MyRelay" --share-code
 whai node import ./profile.json --dry-run
 whai node import ./profile.json --conflict rename
-```
 
-> 安全提示：导出默认剔除全部 API Key 与敏感请求头；导入默认禁止自动读取 Profile 中声明的 `api_key_env` 环境变量，仅在显式传入 `--allow-env-keys` 时才允许。
-
-### 文生图、参考图编辑与离线处理
-
-```powershell
-# 文生图（自动同步到桌面作品库，可选 -o 复制到项目目录）
-whai gen "极简北欧风咖啡杯产品摄影，柔和自然光" -s "MyRelay" -m "gpt-image-1" --size 1024x1024 -o ./hero.png
-
-# 参考图编辑（支持本地图片路径或 HTTP/HTTPS URL）
-whai gen "将背景替换为清晨雪山露台，保留主体" -s "MyRelay" -r ./hero.png -o ./hero_edit.png
-
-# 离线本地图片处理（零 API 费用：convert / resize / compress / crop / rotate）
-whai edit ./hero.png --op resize --format WEBP --edge 1280 --quality 85 -o ./hero_web.webp
-whai edit ./hero.png --op crop --crop 0.1,0.1,0.9,0.9 -o ./hero_crop.png
-
-# 作品库检索与统计
+# 作品库检索、统计与快捷启动桌面端
 whai gallery -q "咖啡杯" --origin cli --limit 10
 whai stats
+whai ui
 ```
+
+> 安全提示：导出默认剔除全部 API Key 与敏感请求头；导入默认禁止自动读取 Profile 中声明的 `api_key_env` 环境变量，仅在显式传入 `--allow-env-keys` 时才允许。非交互管道（如 `echo "一只猫" | whai --json`）与 AI 调用不会触发交互引导。
 
 ## MCP 服务与 AI Agent 一键接入
 
@@ -169,7 +205,7 @@ whai mcp uninstall
 WHai-image-station/
 ├── src/
 │   ├── adapters/        # 官方协议、New-API/One-API（图像/对话/Gemini）与 ComfyUI 适配器
-│   ├── cli/             # whai 命令行实现（零 Qt 依赖）
+│   ├── cli/             # 零 Qt 依赖的 whai 命令行、轻 TUI 交互工作台与首次配置引导
 │   ├── config/          # SQLite 数据库迁移、协议预设、能力推断与加密工具
 │   ├── managers/        # 队列、无头生图服务、自动发现、上传服务、Node Profile、备份与存储管理
 │   ├── mcp/             # 原生异步 stdio MCP 服务、多 Agent 一键安装器与配套 Skill 模板

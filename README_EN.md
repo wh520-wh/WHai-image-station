@@ -60,49 +60,85 @@ python3 -m venv .venv
 | `comfyui` | `comfyui` | `http://127.0.0.1:8188` | Local or LAN ComfyUI workflows (no API key required) |
 | Custom | `custom` | Any full endpoint URL | Direct OpenAI-compatible image request to a custom URL |
 
-## CLI Reference (`whai`)
+## Interactive CLI Workbench (`whai`)
 
-Every command supports global flags `--json` (strict JSON output for scripts and agents) and `--db <path>` (defaults to `~/.imageMaker/data.db`, shared with the desktop app).
+Once registered on `PATH`, you can open CMD, PowerShell, or Git Bash in **any folder** and type `whai` to launch a lightweight interactive studio (similar to `claude`). Generated and edited images are saved directly into your **current working directory** using collision-free keyword + timestamp filenames (`whai_<keyword>_<timestamp>.png`) while automatically archiving into the shared desktop gallery.
 
-### Node Management, Auto-Discovery & Node Profiles
+### 1. Register Global `whai` on `PATH` (One-Time)
 
 ```powershell
-# List sources and ready models
+# From source (or run `.\whai.exe install-cli` inside the portable Windows bundle)
+.\.venv\Scripts\python.exe -m src.cli.main install-cli
+
+# Check current registration status
+whai install-cli --status
+```
+
+> Desktop users can also click **AI Integration → Tools → Register global `whai` on PATH**. Open a new terminal window afterward and run `whai` from any folder.
+
+### 2. Run `whai` in Any Folder (First-Run Wizard + Lightweight TUI/REPL)
+
+```powershell
+cd D:\my-project\assets
+whai
+```
+
+- **First-Run Setup Wizard**: If no active image source is configured yet, `whai` walks you through adding a New-API/One-API relay (with read-only model discovery), importing a `whai://node/v1/...` Node Profile, configuring an official provider, or connecting local ComfyUI — plus optional one-click AI Agent MCP & `PATH` setup. Re-run anytime with `whai setup` or `/setup`.
+- **Interactive TUI/REPL**: Features a live bottom status bar, persistent up/down prompt history, `/` slash-command completion, and `@` local image file completion:
+  - **Type any prompt and press Enter** to generate directly into the current folder (e.g. `./whai_minimalist_coffee_20261222_173509.png`).
+  - **Inline reference editing**: Type `@./sketch.png turn the background into snowy alpine mountains` to attach a one-shot reference image.
+
+Common Slash Commands:
+
+| Command | Action |
+| --- | --- |
+| `/model [index or id]` | List or switch the active default source & model |
+| `/size 16:9` · `/quality 2K` · `/n 2` | Set size/aspect ratio, quality/resolution, and image count |
+| `/format webp` · `/transparent on` | Switch output format and transparent background |
+| `/ref ./a.png` · `/ref clear` | Attach or clear a sticky reference image (local path or URL) |
+| `/edit ./a.png resize 1280 webp` | Zero-cost offline editing (`resize` / `convert` / `compress` / `rotate` / `crop`) |
+| `/out ./img` · `/local off` | Change output subfolder for this session, or archive to gallery only |
+| `/open` · `/ui` | Open the last generated image / launch the desktop GUI in background |
+| `/nodes` · `/mcp` · `/stats` · `/history` | Inspect sources, manage agent MCP, view usage stats and history |
+| `/setup` · `/help` · `/exit` | Re-run setup wizard / show help / exit (`Ctrl+D` also exits) |
+
+### 3. One-Shot Shortcuts & Scriptable Subcommands
+
+You can also generate images directly in one command without typing `gen` (every command supports global `--json` for strict JSON output and `--db <path>`):
+
+```powershell
+# One-shot generation (saves whai_<keyword>_<timestamp>.png to CWD + archives to gallery)
+whai "Minimalist Nordic ceramic coffee cup product photo, soft morning light"
+whai --size 16:9 -n 2 "Sunrise over an alpine wooden cabin"
+
+# One-shot reference image editing (inline @file or -r flag)
+whai "@./hero.png Place the cup on a sunlit alpine wooden terrace"
+whai -r ./hero.png -o ./hero_edit.png "Clean white studio background"
+
+# Archive to desktop gallery only without writing a copy into CWD
+whai --no-local "Test prompt"
+
+# Zero-cost offline local image editing (also writes directly into CWD by default)
+whai edit ./hero.png --op resize --format WEBP --edge 1280 --quality 85
+whai edit ./hero.png --op crop --crop 0.1,0.1,0.9,0.9 -o ./hero_crop.png
+
+# Node management, auto-discovery & sanitized Node Profiles
 whai node list
 whai models --configured-only
-
-# Add a relay or local ComfyUI preset and encrypt its API key locally
 whai node add-preset new_api_images --name "MyRelay" --base-url "https://your-relay.example.com/v1"
 whai node set-key "MyRelay" "your-api-key-here"
-
-# Read-only model discovery & capability inference (no paid generation calls)
 whai node discover "MyRelay" --apply
-
-# Export / import sanitized Node Profiles (JSON file or single-line whai://node/v1/... share code)
 whai node export --nodes "MyRelay" --share-code
 whai node import ./profile.json --dry-run
 whai node import ./profile.json --conflict rename
-```
 
-> Security note: Exports always strip API keys and sensitive headers. Imports block reading `api_key_env` environment variables by default unless `--allow-env-keys` is explicitly passed.
-
-### Generation, Reference Editing & Offline Processing
-
-```powershell
-# Text-to-image (auto-synced to desktop gallery; optional -o copies output to your project)
-whai gen "Minimalist Nordic ceramic coffee cup product photo, soft morning light" -s "MyRelay" -m "gpt-image-1" --size 1024x1024 -o ./hero.png
-
-# Reference image editing (accepts local image path or HTTP/HTTPS URL)
-whai gen "Place the cup on a sunlit alpine wooden terrace, keep the subject unchanged" -s "MyRelay" -r ./hero.png -o ./hero_edit.png
-
-# Zero-cost offline local image editing (convert / resize / compress / crop / rotate)
-whai edit ./hero.png --op resize --format WEBP --edge 1280 --quality 85 -o ./hero_web.webp
-whai edit ./hero.png --op crop --crop 0.1,0.1,0.9,0.9 -o ./hero_crop.png
-
-# Search shared gallery and inspect usage stats
+# Search shared gallery, inspect stats, or launch desktop studio
 whai gallery -q "coffee cup" --origin cli --limit 10
 whai stats
+whai ui
 ```
+
+> Security note: Exports always strip API keys and sensitive headers. Imports block reading `api_key_env` environment variables by default unless `--allow-env-keys` is explicitly passed. Non-TTY pipes (e.g. `echo "a cat" | whai --json`) and scripted calls never block on interactive prompts.
 
 ## MCP Server & One-Click AI Agent Integration
 
@@ -169,7 +205,7 @@ whai mcp uninstall
 WHai-image-station/
 ├── src/
 │   ├── adapters/        # Official, New-API/One-API (Images/Chat/Gemini), and ComfyUI adapters
-│   ├── cli/             # Zero-Qt `whai` CLI implementation
+│   ├── cli/             # Zero-Qt `whai` CLI, lightweight interactive TUI/REPL, and setup wizard
 │   ├── config/          # SQLite schema migrations, presets, capabilities, and encryption
 │   ├── managers/        # Queue, headless generation service, discovery, upload, profiles, backups, storage
 │   ├── mcp/             # Native async stdio MCP server, multi-agent installer, and skill template
