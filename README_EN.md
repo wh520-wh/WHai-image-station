@@ -122,8 +122,9 @@ whai --no-local "Test prompt"
 whai edit ./hero.png --op resize --format WEBP --edge 1280 --quality 85
 whai edit ./hero.png --op crop --crop 0.1,0.1,0.9,0.9 -o ./hero_crop.png
 
-# Node management, auto-discovery & sanitized Node Profiles
+# Node management, read-only health check, auto-discovery & sanitized Node Profiles
 whai node list
+whai node test
 whai models --configured-only
 whai node add-preset new_api_images --name "MyRelay" --base-url "https://your-relay.example.com/v1"
 whai node set-key "MyRelay" "your-api-key-here"

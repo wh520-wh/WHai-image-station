@@ -168,10 +168,13 @@ class Database:
         if current_version < 5:
             await self._migrate_to_v5()
 
+        if current_version < 6:
+            await self._migrate_to_v6()
+
         if current_version < 1:
             await self.migrate_legacy_openai_config()
 
-        target_version = 5
+        target_version = 6
         if current_version < target_version:
             await self.connection.execute(f"PRAGMA user_version = {target_version}")
             await self.connection.commit()
@@ -237,7 +240,7 @@ class Database:
             SELECT id, name, interface_type, auth_preset, api_base_url,
                    api_key_encrypted, custom_headers, proxy, is_active,
                    response_format, upload_config_json, extra_config_json,
-                   allow_agent_call
+                   allow_agent_call, health_status, last_checked_at, last_error
             FROM sources
         """
         if active_only:
@@ -252,7 +255,7 @@ class Database:
             SELECT id, name, interface_type, auth_preset, api_base_url,
                    api_key_encrypted, custom_headers, proxy, is_active,
                    response_format, upload_config_json, extra_config_json,
-                   allow_agent_call
+                   allow_agent_call, health_status, last_checked_at, last_error
             FROM sources WHERE id = ?
             """,
             (source_id,),
@@ -286,40 +289,91 @@ class Database:
         allow_agent_call = source.get("allow_agent_call")
         if allow_agent_call is None:
             allow_agent_call = existing.get("allow_agent_call", 1) if existing else 1
+        custom_headers_serialized = (
+            self._serialize_json_field(source.get("custom_headers"), "{}")
+            if source.get("custom_headers") is not None
+            else None
+        )
+        new_iface = source.get("interface_type", "openai_images")
+        new_auth = source.get("auth_preset", "openai")
+        new_url = source.get("api_base_url", "")
+
+        if existing:
+            # Automatically reset stale health errors whenever connection credentials/endpoints change.
+            conn_changed = (
+                existing.get("interface_type") != new_iface
+                or existing.get("auth_preset") != new_auth
+                or (existing.get("api_base_url") or "").strip() != (new_url or "").strip()
+                or existing.get("api_key_encrypted") != api_key_encrypted
+                or (existing.get("custom_headers") or "") != (custom_headers_serialized or "")
+            )
+            if conn_changed:
+                health_status = "unverified"
+                last_checked_at = ""
+                last_error = ""
+            else:
+                health_status = str(source.get("health_status") or existing.get("health_status") or "unverified")
+                last_checked_at = str(
+                    source.get("last_checked_at")
+                    if "last_checked_at" in source
+                    else (existing.get("last_checked_at") or "")
+                )
+                last_error = str(
+                    source.get("last_error") if "last_error" in source else (existing.get("last_error") or "")
+                )
+        else:
+            health_status = str(source.get("health_status") or "unverified")
+            last_checked_at = str(source.get("last_checked_at") or "")
+            last_error = str(source.get("last_error") or "")
+
         await self.execute(
             """
             INSERT INTO sources
             (id, name, interface_type, auth_preset, api_base_url, api_key_encrypted,
              custom_headers, proxy, is_active, response_format,
-             upload_config_json, extra_config_json, allow_agent_call)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             upload_config_json, extra_config_json, allow_agent_call,
+             health_status, last_checked_at, last_error)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name, interface_type=excluded.interface_type,
                 auth_preset=excluded.auth_preset, api_base_url=excluded.api_base_url,
                 api_key_encrypted=excluded.api_key_encrypted, custom_headers=excluded.custom_headers,
                 proxy=excluded.proxy, is_active=excluded.is_active, response_format=excluded.response_format,
                 upload_config_json=excluded.upload_config_json, extra_config_json=excluded.extra_config_json,
-                allow_agent_call=excluded.allow_agent_call
+                allow_agent_call=excluded.allow_agent_call,
+                health_status=excluded.health_status, last_checked_at=excluded.last_checked_at,
+                last_error=excluded.last_error
             """,
             (
                 source_id,
                 source["name"],
-                source.get("interface_type", "openai_images"),
-                source.get("auth_preset", "openai"),
-                source.get("api_base_url", ""),
+                new_iface,
+                new_auth,
+                new_url,
                 api_key_encrypted,
-                self._serialize_json_field(source.get("custom_headers"), "{}")
-                if source.get("custom_headers") is not None
-                else None,
+                custom_headers_serialized,
                 source.get("proxy"),
                 source.get("is_active", 1),
                 source.get("response_format", "openai"),
                 self._serialize_json_field(upload_config_raw, "{}"),
                 self._serialize_json_field(extra_config_raw, "{}"),
                 int(bool(allow_agent_call)),
+                health_status,
+                last_checked_at,
+                last_error,
             ),
         )
         return source_id
+
+    async def update_source_health(self, source_id: str, health_status: str, last_error: str = "") -> None:
+        """Persist source health status (`healthy` | `unverified` | `auth_failed` | `endpoint_error`)."""
+        from datetime import datetime
+
+        checked_at = datetime.now().isoformat(timespec="seconds")
+        await self.execute(
+            "UPDATE sources SET health_status = ?, last_checked_at = ?, last_error = ? WHERE id = ?",
+            (health_status, checked_at, (last_error or "")[:300], source_id),
+        )
 
     async def delete_source(self, source_id: str):
         await self.execute("DELETE FROM source_models WHERE source_id = ?", (source_id,))
@@ -461,6 +515,12 @@ class Database:
             "CREATE INDEX IF NOT EXISTS idx_history_origin ON generation_history(origin)"
         )
 
+    async def _migrate_to_v6(self):
+        """Add persisted source health status, last check timestamp, and last error summary."""
+        await self._ensure_column("sources", "health_status", "TEXT DEFAULT 'unverified'")
+        await self._ensure_column("sources", "last_checked_at", "TEXT DEFAULT ''")
+        await self._ensure_column("sources", "last_error", "TEXT DEFAULT ''")
+
     async def migrate_legacy_openai_config(self):
         existing = await self.get_sources()
         if existing:
@@ -529,6 +589,9 @@ class Database:
             "upload_config_json": (row[10] if len(row) > 10 and row[10] else "{}"),
             "extra_config_json": (row[11] if len(row) > 11 and row[11] else "{}"),
             "allow_agent_call": 1 if (len(row) <= 12 or row[12] is None) else int(bool(row[12])),
+            "health_status": (row[13] if len(row) > 13 and row[13] else "unverified"),
+            "last_checked_at": (row[14] if len(row) > 14 and row[14] else ""),
+            "last_error": (row[15] if len(row) > 15 and row[15] else ""),
         }
 
     def _row_to_source_model(self, row) -> dict:
@@ -764,7 +827,8 @@ class Database:
             "SELECT COUNT(*), COALESCE(GROUP_CONCAT("
             "id || '|' || name || '|' || interface_type || '|' || api_base_url || '|' || is_active || '|' || "
             "COALESCE(allow_agent_call, 1) || '|' || CASE WHEN api_key_encrypted IS NOT NULL THEN 1 ELSE 0 END || '|' || "
-            "COALESCE(upload_config_json, '') || '|' || COALESCE(extra_config_json, '')"
+            "COALESCE(upload_config_json, '') || '|' || COALESCE(extra_config_json, '') || '|' || "
+            "COALESCE(health_status, 'unverified') || '|' || COALESCE(last_checked_at, '')"
             "), '') FROM sources"
         )
         m_row = await self.fetchone(

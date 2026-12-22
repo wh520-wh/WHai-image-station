@@ -1,46 +1,37 @@
-# 模块职责与扩展约定
+# 架构说明
 
-应用保留 Python 业务逻辑与 QML 界面。模块按照变化原因划分：图片文件规则、参考图数据兼容、历史记录、任务运行和 Qt 展示各有明确归属。
+WHai Image Station 采用 **共享核心 + 三端入口** 的本地优先架构：Python 负责数据库、协议适配、文件处理、CLI 与原生 MCP 服务，QML / Qt Quick 负责桌面端交互。三端共用同一份 SQLite WAL 数据库（`~/.imageMaker/data.db`）与本地图片目录（`~/Pictures/imageMaker/`）。
 
-| 模块 | 负责 | 调用方不应承担 |
+## 模块划分
+
+| 层级 | 模块 | 职责 |
 | --- | --- | --- |
-| `src/managers/image_assets.py` | 有界读图、格式校验、参考图文件副本、缩略图、转换/缩小/压缩 | SQL、QML 状态、模板字段兼容 |
-| `src/managers/reference_manager.py` | 顶层和 params 内参考字段的兼容读取/改写、保留设置、旧引用迁移 | ZIP 编码、页面反馈、服务商请求 |
-| `src/managers/migration_manager.py` | 归档版本、选择项、冲突策略、ZIP 去重、路径恢复与失败回滚 | 复制参考字段协议、依赖某个服务商生成缩略图 |
-| `src/managers/history_manager.py` | 历史读取/删除、本地处理记录的构造与保存、识别本地处理记录 | Qt 属性、图片处理控件 |
-| `src/managers/local_batch_manager.py` | 本地批次输入、参数快照、状态持久化、停止和恢复、输出复用及稳定历史标识 | QML 属性、文件选择、付费生成队列 |
-| `src/managers/storage_manager.py` | 存储统计、完整引用集合、未引用文件预览、复核、回收区与撤销 | 页面布局、自动删除、跟随目录联接 |
-| `src/managers/queue_manager.py` | 事件唤醒、并发额度、任务完成等待、状态副本、工作线程退出 | 页面布局和轮询计时 |
-| `src/managers/task_chain_executor.py` | 顺序执行、暂停/继续/停止、通过队列通知等待终态 | 直接轮询跨线程任务字段 |
-| `src/desktop.py` | Qt 属性/信号/槽、文件选择、异步操作状态、展示与导航 | 图片编码细节、本地处理历史表字段 |
-| `src/ui/pages/ToolsPage.qml` | 图片处理与生成流程的切换 | 工作流编辑细节和图片处理逻辑 |
+| 入口层 | `src/main.py` / `src/app.py` | QML 桌面端入口、数据库初始化、旧参考图一次性迁移 |
+| 入口层 | `src/cli/` / `src/cli_main.py` | 零 Qt 依赖的 `whai` CLI、轻量交互式 TUI/REPL、首次配置引导、关键词时间戳本地落盘 |
+| 入口层 | `src/mcp/` | 原生零依赖异步 JSON-RPC 2.0 `stdio` MCP 服务（6 工具）、11 款 AI Agent 一键安装器、主动触发 Skill 模板 |
+| 展示桥接 | `src/desktop.py`、`src/ui/` | Qt 属性/信号/槽（`StudioBridge`）、7 个 QML 页面（创作/作品库/提示词/来源/工具/AI 接入/设置）与共用组件 |
+| 核心业务 | `src/managers/generation_service.py` | CLI 与 MCP 共用的无头生图/修图门面、严格密钥预检、模型健康排序与推荐选型 |
+| 队列与流程 | `src/managers/queue_manager.py`、`task_chain_executor.py` | 桌面端后台并发队列（事件唤醒）、顺序流程执行（暂停/继续/停止） |
+| 节点生态 | `src/managers/discovery_manager.py`、`node_profile_manager.py`、`upload_manager.py` | 只读模型自动发现与连通性探活、脱敏 `whai-node-profile/v1` 导入导出、四类参考图传输与自定义上传 |
+| 协议适配 | `src/adapters/` | OpenAI/New-API 图像、OpenAI 对话生图、Gemini（Interactions & `:generateContent`）、BFL FLUX.2、MiniMax、本地 ComfyUI |
+| 资产与存储 | `src/managers/image_assets.py`、`local_batch_manager.py`、`storage_manager.py`、`migration_manager.py` | 离线 Pillow 处理与批次恢复、托管参考图副本、存储扫描与可撤销回收区、`.imbackup` v3 备份迁移 |
+| 持久化 | `src/config/database.py`、`encryption.py`、`providers.py` | SQLite WAL（schema v6）、AES-GCM 密钥加密、协议预置与三层能力合并 |
 
-`ImageToolsPanel.qml` 和 `WorkflowPanel.qml` 分别承载两种工具体验，共用 Theme、按钮、输入框、图标及减少动态效果设置。批量图片列表复用 RecordModel，状态只通知变更行，ListView 按视口创建控件；批量汇总按状态差量更新。流程身份由正在编辑的流程派生，保留已保存设置的条件只定义一次。
+## 核心数据流
 
-## 初始化与关闭
+- **桌面端**：`QML 页面 → StudioBridge → QueueManager / LocalBatchManager → Adapter / image_assets → SQLite WAL`
+- **CLI / MCP**：`whai CLI / MCP Server → generation_service → Adapter / image_assets → SQLite WAL`
+- **跨进程同步**：桌面端通过 `Database.get_sync_fingerprint()` 定时轻量感知 CLI/MCP 新增记录与节点变动，自动刷新作品库与来源列表。
 
-`ImageMakerApp._async_init()` 连接数据库后执行一次旧参考图迁移，再初始化管理器与界面。HistoryManager 和 StudioBridge 不重复扫描。独立调用管理器的程序若需要迁移旧数据，应在初始化阶段显式调用 `migrate_references(db)`。
+## 数据库与健康状态（Schema v6）
 
-队列事件来自后台线程，Qt 通过排队信号在 GUI 线程接收。队列空闲时等待事件；流程等待任务完成通知。取消一个观察者不取消生成任务。预览的耗时计时与业务事件分开，仅在选中的任务进行中时启用。流程管理器负责关闭自己的执行线程，界面不读取私有线程集合。
+- `sources`：来源协议、URL、AES-GCM 密文 Key、`upload_config_json`、`extra_config_json`、`allow_agent_call`，以及健康状态字段 `health_status`（`healthy` / `unverified` / `auth_failed` / `endpoint_error`）、`last_checked_at`、`last_error`。修改连接配置保存时自动重置为 `unverified`。
+- `source_models`：模型 ID、默认参数、`reference_image_enabled`、`capabilities_json`。
+- `generation_history`：任务状态、多图路径、结构化诊断卡与来源标记 `origin`（`desktop` / `cli` / `mcp:<client>`）。
+- `local_tool_items`：本机离线批处理队列与崩溃恢复状态（不随 `.imbackup` 跨机迁移）。
 
-本地批处理由 LocalBatchManager 执行，StudioBridge 只保留任务句柄并将变更行映射到 Qt 模型。每张图片在工作线程处理，再在应用事件循环写入历史。加载、处理、导出相互排斥。停止只影响尚未开始的图片；应用关闭先等待当前图片与落库，以及正在进行的存储操作，再取消其他界面任务并关闭数据库。
+## 资产与安全约束
 
-schema v4 新增 `local_tool_items`，保存逐项 JSON 和顺序，不与付费任务混用，也不写入便携备份。执行前提交全部参数与预留输出路径，文件发布后提交结果，再用稳定任务标识保存历史。任一步意外中断后，恢复仍只等待用户操作；预留路径存在时验证并复用文件，历史已有相同标识时不重复写入。逐项状态只更新对应数据库行和 Qt 模型行，添加/移除输入时用事务保存列表。
-
-## 图片与参考图
-
-`ImageInfo` 和 `ImageEditInfo` 定义文件模块的返回字段；QML 的 URL、忙碌状态和落库状态由桥接层补充。处理始终生成新文件，保持原图；失败清理半成品。方向、透明度和兼容的颜色配置由文件模块处理。
-
-参考图副本按内容散列命名，发布文件时在进程内同步，只有实际创建副本的操作拥有新增文件的回滚权。生成作品与参考副本是不同文件；删除作品不会破坏已保留的引用。存储清理由用户预览并选择，保护所有持久化及活动引用，保留一天内的新文件。执行前重读引用，比较大小与修改时间；仅操作管理目录内无链接的文件。回收清单先落盘再移动文件，撤销独占创建目标，不覆盖已有文件。清空回收区需要单独确认。
-
-备份按同一文件路径缓存归档成员，再按内容去重，缓存不保留大图片字节。导入跟踪本次创建的文件，失败时清理它们并回滚数据库，已有文件保留。旧备份缺少参考图本体时，保留路径供用户重新选择。
-
-本地工具记录使用稳定的 `local_image` 类型；展示文字独立。复用本地处理记录进入图片工具，不把输出品质等参数灌入生图草稿。
-
-批量执行前使用文件模块的共用参数校验，每次开始固定设置，单项失败继续后续图片。编码失败清理半成品；历史写入失败保留结果，重试沿用该项参数并复用已有文件。作品库只在一批结束后刷新，刷新失败不会改变已保存项的状态。导出由文件模块流式复制，独占创建目标文件，同名自动递增序号，失败只清理本次创建的文件。
-
-## 添加一种本地处理
-
-先在 `image_assets.process_image()` 增加明确的处理分支、参数校验与结果规则，再在 ImageToolsPanel 添加对应操作。裁切使用 EXIF 方向修正后的归一化矩形，旋转使用顺时针 90/180/270 度。LocalBatchManager 负责执行状态，通过 `HistoryManager.save_local_edit()` 保存历史，桥接层仅提供 Qt 展示。新增参数应同步更新持久化与 UI，不先建设插件框架。
-
-验证应覆盖真正的行为：原图保留、格式/尺寸/方向/透明度、失败清理、历史记录和真实 QML 操作。修改参考图规则时同时验证保存、跨目录恢复、删除原作品及失败回滚。完成必要检查后，再进入打包验证。
+- **参考图与清理**：参考图按内容哈希保存在 `references/`，删除原作品不破坏历史/模板引用；存储清理保护所有持久化与活动引用、保留 24 小时内新文件、跳过符号链接与目录联接，支持跨重启撤销。
+- **备份边界**：`.imbackup` v3 未压缩总量上限 2 GiB，默认剔除密钥与敏感请求头，支持 8 位以上密码加密携带密钥。
+- **扩展约定**：新增协议在 `src/adapters/` 继承 `BaseAdapter` 并在 `src/adapters/__init__.py` 与 `src/config/providers.py` 注册；新增离线处理在 `image_assets.process_image()` 统一校验；新增 QML 模块需同步更新 `tools/pyinstaller_hooks/hook-PySide6.QtQml.py`。

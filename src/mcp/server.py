@@ -19,6 +19,7 @@ from src.managers.generation_service import (
     list_available_models,
     make_preview_thumbnail_b64,
     open_database,
+    pick_recommended_model,
 )
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
@@ -28,7 +29,10 @@ SERVER_INSTRUCTIONS = (
     "WHai Image Station is the user's local unified image generation and processing hub "
     "(sharing sources, keys, history, and gallery with the desktop app). "
     "Before generating images, tell the user you are using WHai Image Station and which source/model you picked. "
-    "Call list_image_models first when unsure which models or capabilities (reference image, aspect ratio, transparent background) are available. "
+    "Call list_image_models first when unsure which models are healthy or what capabilities are supported. "
+    "Prefer the `recommended` model or models with `health_status == 'healthy'`. "
+    "Do NOT blindly retry sources marked `auth_failed` or `endpoint_error` unless the user explicitly asks; "
+    "if no healthy or unverified source is available, stop and ask the user to update the API key or endpoint. "
     "After finishing, explicitly report how many images were generated, the model/size used, and the saved local file path(s)."
 )
 
@@ -319,14 +323,31 @@ class McpStdioServer:
                     configured_only=bool(arguments.get("configured_only", False)),
                 )
                 settings = await get_mcp_settings(db)
-                return self._tool_json(
-                    {
-                        "success": True,
-                        "count": len(models),
-                        "mcp_max_per_call": settings["max_per_call"],
-                        "models": models,
-                    }
-                )
+                recommended = pick_recommended_model(models)
+                payload: dict[str, Any] = {
+                    "success": True,
+                    "count": len(models),
+                    "mcp_max_per_call": settings["max_per_call"],
+                    "recommended": (
+                        {
+                            "source_id": recommended["source_id"],
+                            "source_name": recommended["source_name"],
+                            "model_config_id": recommended["model_config_id"],
+                            "model_id": recommended["model_id"],
+                            "display_name": recommended["display_name"],
+                            "health_status": recommended["health_status"],
+                        }
+                        if recommended
+                        else None
+                    ),
+                    "models": models,
+                }
+                if not recommended:
+                    payload["warning"] = (
+                        "当前没有健康或待验证的可用生图节点（所有节点可能未配密钥或已标记 auth_failed/endpoint_error）。"
+                        "请不要盲目重试失效节点，先提示用户在 WHai 桌面端或运行 `whai node test` / `whai setup` 检查密钥。"
+                    )
+                return self._tool_json(payload)
 
             if tool_name == "generate_image":
                 settings = await get_mcp_settings(db)

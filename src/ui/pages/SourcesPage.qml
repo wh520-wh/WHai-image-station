@@ -154,6 +154,12 @@ Item {
             border.color: Theme.border
         }
         MenuItem {
+            text: "测试连通性（免费只读）"
+            enabled: !s.discoveryBusy
+            onTriggered: studio.testSourceConnection(page.editing, keyField.text)
+        }
+        MenuSeparator {}
+        MenuItem {
             text: "复制单行分享码"
             onTriggered: studio.copyNodeShareCode(page.selectedId)
         }
@@ -464,11 +470,21 @@ Item {
                                 width: 6
                                 height: 6
                                 radius: 3
-                                color: !modelData.is_active ? Theme.muted : (modelData.has_key || modelData.auth_preset === "none") ? Theme.accent : Theme.border
+                                color: !modelData.is_active ? Theme.muted
+                                       : (modelData.health_status === "auth_failed" || modelData.health_status === "endpoint_error") ? Theme.danger
+                                       : (modelData.has_key || modelData.auth_preset === "none") ? Theme.accent
+                                       : Theme.border
                             }
                             Caption {
-                                text: !modelData.is_active ? "已停用" : (modelData.auth_preset === "none" ? "本地免密钥" : modelData.has_key ? "已就绪" : "待填密钥")
-                                color: !modelData.is_active ? Theme.muted : (modelData.has_key || modelData.auth_preset === "none") ? Theme.accent : Theme.muted
+                                text: !modelData.is_active ? "已停用"
+                                      : modelData.health_status === "auth_failed" ? "密钥异常"
+                                      : modelData.health_status === "endpoint_error" ? "地址异常"
+                                      : modelData.health_status === "healthy" ? "已验证可用"
+                                      : (modelData.auth_preset === "none" ? "本地免密钥" : modelData.has_key ? "已就绪" : "待填密钥")
+                                color: !modelData.is_active ? Theme.muted
+                                       : (modelData.health_status === "auth_failed" || modelData.health_status === "endpoint_error") ? Theme.danger
+                                       : (modelData.has_key || modelData.auth_preset === "none") ? Theme.accent
+                                       : Theme.muted
                             }
                             Item {
                                 Layout.fillWidth: true

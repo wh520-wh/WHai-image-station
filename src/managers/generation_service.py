@@ -24,6 +24,11 @@ from src.config.generation import generation_options, is_http_url
 from src.config.providers import adapter_id, make_preset, model_capabilities
 from src.config.utils import get_thumbnail_path, parse_headers, parse_json_dict, safe_int
 from src.managers import image_assets
+from src.managers.discovery_manager import (
+    AUTH_HEADER_NAMES,
+    classify_generation_error_health,
+    is_placeholder_url,
+)
 from src.managers.history_manager import LOCAL_EDIT_PLATFORM
 from src.models.platform_config import PlatformConfig
 from src.models.task import GenerationTask
@@ -54,13 +59,48 @@ async def open_database(db_path: str | None = None) -> Database:
     return db
 
 
+HEALTH_PRIORITY = {
+    "healthy": 0,
+    "unverified": 1,
+    "endpoint_error": 2,
+    "auth_failed": 3,
+}
+
+
+def _decrypt_source_key(source: dict[str, Any]) -> str:
+    enc = source.get("api_key_encrypted")
+    if not enc:
+        return ""
+    try:
+        return (encryption.decrypt(enc) or "").strip()
+    except Exception:
+        return ""
+
+
+def _has_auth_header(source: dict[str, Any]) -> bool:
+    headers = parse_headers(source.get("custom_headers"))
+    return any(k.strip().lower() in AUTH_HEADER_NAMES and str(v).strip() for k, v in headers.items())
+
+
 def is_source_configured(source: dict[str, Any], api_key_override: str = "") -> bool:
-    return bool(
-        api_key_override
-        or source.get("api_key_encrypted")
-        or source.get("auth_preset") == "none"
-        or parse_headers(source.get("custom_headers"))
-    )
+    base_url = str(source.get("api_base_url") or "").strip()
+    if is_placeholder_url(base_url):
+        return False
+    if source.get("auth_preset") == "none":
+        return True
+    if (api_key_override or "").strip():
+        return True
+    if _decrypt_source_key(source):
+        return True
+    return _has_auth_header(source)
+
+
+def pick_recommended_model(models: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the top recommended configured model that is not known-broken."""
+    for item in models:
+        if item.get("configured") and item.get("health_status", "unverified") in ("healthy", "unverified"):
+            return item
+    return None
 
 
 def _redact_text(text: str | None, secret: str) -> str:
@@ -165,6 +205,9 @@ async def list_available_models(
                 "interface_type": source["interface_type"],
                 "configured": configured,
                 "allow_agent_call": bool(source.get("allow_agent_call", 1)),
+                "health_status": source.get("health_status") or "unverified",
+                "last_checked_at": source.get("last_checked_at") or "",
+                "last_error": source.get("last_error") or "",
                 "model_config_id": model["id"],
                 "model_id": model["model_id"],
                 "display_name": model["display_name"],
@@ -187,6 +230,15 @@ async def list_available_models(
                 },
             }
         )
+    items.sort(
+        key=lambda row: (
+            0 if row["configured"] else 1,
+            HEALTH_PRIORITY.get(row["health_status"], 1),
+            0 if row["is_default"] else 1,
+            row["source_name"].lower(),
+            row["display_name"].lower(),
+        )
+    )
     return items
 
 
@@ -243,25 +295,22 @@ async def resolve_target(
     if chosen_source is None:
         last_source_id = await db.get_pref("last_source", "")
         last_model_id = await db.get_pref("last_model", "")
-        candidate = next(
-            (
-                s
-                for s in sources
-                if s["id"] == last_source_id
-                and is_source_configured(s, env_key)
-                and models_by_source.get(s["id"])
-            ),
-            None,
-        )
-        if not candidate:
-            candidate = next(
-                (s for s in sources if is_source_configured(s, env_key) and models_by_source.get(s["id"])),
-                None,
+        configured_sources = [
+            s for s in sources if is_source_configured(s, env_key) and models_by_source.get(s["id"])
+        ]
+        if not configured_sources:
+            raise ValueError(
+                "尚未找到配置完整且有效的可用来源（请先在桌面端「来源」或 `whai setup` 中填写真实接口地址与有效 API Key，或启动本地 ComfyUI）。"
             )
-        if not candidate:
-            raise ValueError("尚未找到已配置密钥的可用来源。请先在桌面端「来源」填写密钥，或启动本地 ComfyUI 节点。")
-        chosen_source = candidate
-        if last_model_id:
+        # Prefer healthy & default sources; avoid auth_failed/endpoint_error when a healthy/unverified source exists.
+        configured_sources.sort(
+            key=lambda s: (
+                HEALTH_PRIORITY.get(str(s.get("health_status") or "unverified"), 1),
+                0 if s["id"] == last_source_id else 1,
+            )
+        )
+        chosen_source = configured_sources[0]
+        if chosen_source["id"] == last_source_id and last_model_id:
             chosen_model = next((m for m in models_by_source[chosen_source["id"]] if m["id"] == last_model_id), None)
 
     if chosen_model is None:
@@ -270,11 +319,14 @@ async def resolve_target(
             raise ValueError(f"来源「{chosen_source['name']}」下没有启用的模型。")
         chosen_model = src_models[0]
 
-    api_key = env_key or (
-        encryption.decrypt(chosen_source["api_key_encrypted"]) if chosen_source.get("api_key_encrypted") else ""
-    )
+    api_key = env_key or _decrypt_source_key(chosen_source)
+    if is_placeholder_url(str(chosen_source.get("api_base_url") or "")):
+        raise ValueError(f"来源「{chosen_source['name']}」的接口地址仍是示例占位地址，请先填写真实 URL。")
     if not is_source_configured(chosen_source, api_key):
-        raise ValueError(f"来源「{chosen_source['name']}」未配置 API Key。请在桌面端或通过 WHAI_API_KEY 提供密钥。")
+        raise ValueError(
+            f"来源「{chosen_source['name']}」缺少有效的 API Key（或本机密文解密为空）。"
+            "请在桌面端「来源」重新保存密钥，或运行 `whai node set-key`。"
+        )
 
     caps = model_capabilities(
         chosen_source["interface_type"],
@@ -366,11 +418,17 @@ async def generate_image(
         api_key_override=api_key_override,
     )
     caps = config.capabilities
+    saved_size = chosen_model.get("default_size") or ""
+    if saved_size and saved_size not in caps["sizes"] and not caps.get("custom_size"):
+        saved_size = ""
+    saved_quality = chosen_model.get("default_quality") or ""
+    if saved_quality and saved_quality not in caps["qualities"]:
+        saved_quality = ""
     draft = {
         "prompt": text,
         "negative_prompt": negative_prompt,
-        "size": size or chosen_model.get("default_size") or caps["sizes"][0],
-        "quality": quality or chosen_model.get("default_quality") or caps["qualities"][0],
+        "size": size or saved_size or caps["sizes"][0],
+        "quality": quality or saved_quality or caps["qualities"][0],
         "n": n,
         "seed": seed,
         "reference": reference_image,
@@ -450,6 +508,14 @@ async def generate_image(
     task.status = "COMPLETED" if result.success else "FAILED"
     task.result_paths = gallery_paths
     task.error = error_msg
+
+    # Passive health self-learning: mark healthy on success, or auth_failed/endpoint_error on hard failures.
+    if result.success:
+        await db.update_source_health(chosen_source["id"], "healthy", "")
+    else:
+        classified = classify_generation_error_health(error_msg, raw_diag)
+        if classified is not None:
+            await db.update_source_health(chosen_source["id"], classified[0], classified[1])
 
     saved_params = dict(task.params)
     if ref_path:

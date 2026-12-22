@@ -297,3 +297,206 @@ async def discover_models(
         )
     )
     return discovered
+
+
+AUTH_HEADER_NAMES = frozenset(
+    {"authorization", "x-api-key", "api-key", "x-goog-api-key", "x-key", "x-auth-token", "x-token"}
+)
+PLACEHOLDER_HOSTS = frozenset({"your-relay.example.com"})
+
+
+def is_placeholder_url(url: str) -> bool:
+    parsed = urlsplit((url or "").strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return True
+    host = (parsed.hostname or "").lower()
+    return host in PLACEHOLDER_HOSTS
+
+
+def classify_generation_error_health(error_text: str | None, diagnostic: Any = None) -> tuple[str, str] | None:
+    """Classify a generation error into a persisted source health status, or None for transient errors."""
+    raw = (error_text or "").strip()
+    diag_cat = ""
+    diag_orig = ""
+    if diagnostic is not None:
+        if isinstance(diagnostic, dict):
+            diag_cat = str(diagnostic.get("category") or "").lower()
+            diag_orig = str(diagnostic.get("original") or "")
+        else:
+            cat = getattr(diagnostic, "category", None)
+            diag_cat = str(getattr(cat, "value", cat) or "").lower()
+            diag_orig = str(getattr(diagnostic, "original", "") or "")
+
+    combined = f"{raw} {diag_orig}".lower()
+    summary = (raw or diag_orig or "请求失败").strip()[:240]
+
+    # Auth failures (401/403, invalid key, unauthorized)
+    if (
+        diag_cat in {"auth", "authentication", "unauthorized"}
+        or any(
+            tok in combined
+            for tok in (
+                "http 401",
+                "http 403",
+                "401 unauthorized",
+                "403 forbidden",
+                "invalid api key",
+                "incorrect api key",
+                "invalid_api_key",
+                "authentication failed",
+                "密钥无效",
+                "鉴权失败",
+                "认证失败",
+                "api key 无效",
+                "未授权",
+            )
+        )
+    ):
+        return ("auth_failed", summary)
+
+    # Endpoint / connectivity failures (404/405, refused, DNS)
+    if any(
+        tok in combined
+        for tok in (
+            "http 404",
+            "http 405",
+            "404 not found",
+            "page not found",
+            "connection refused",
+            "connecterror",
+            "getaddrinfo failed",
+            "name or service not known",
+            "无法连接",
+            "接口不存在",
+            "未找到该接口",
+        )
+    ):
+        return ("endpoint_error", summary)
+
+    return None
+
+
+async def probe_source_health(
+    source: dict[str, Any],
+    *,
+    api_key: str = "",
+    client: httpx.AsyncClient | None = None,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Read-only zero-cost connectivity & credential probe for a source node."""
+    base_url = str(source.get("api_base_url") or "").strip().rstrip("/")
+    parsed = urlsplit(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or is_placeholder_url(base_url):
+        return {
+            "ok": False,
+            "health_status": "endpoint_error",
+            "message": "请先填写有效的真实 API 地址（当前为空或占位地址）。",
+            "http_status": None,
+            "model_count": None,
+        }
+
+    auth_preset = str(source.get("auth_preset") or "openai")
+    custom_headers = parse_headers(source.get("custom_headers"))
+    has_auth_header = any(
+        k.strip().lower() in AUTH_HEADER_NAMES and str(v).strip() for k, v in custom_headers.items()
+    )
+    if auth_preset != "none" and not (api_key or "").strip() and not has_auth_header:
+        return {
+            "ok": False,
+            "health_status": "auth_failed",
+            "message": "未配置有效的 API Key 或鉴权请求头。",
+            "http_status": None,
+            "model_count": None,
+        }
+
+    interface_type = str(source.get("interface_type") or "openai_images")
+    if interface_type == "comfyui":
+        probe_url = f"{base_url}/system_stats"
+    elif interface_type == "custom":
+        # Custom full-URL endpoints often don't share a /models path; probe base origin/path carefully.
+        probe_url = f"{parsed.scheme}://{parsed.netloc}/v1/models"
+    else:
+        probe_url = f"{base_url}/models"
+
+    headers = _build_discovery_headers(source, api_key)
+    proxy = source.get("proxy") or None
+    owned_client = client is None
+    http_client = client or httpx.AsyncClient(
+        proxy=proxy,
+        timeout=httpx.Timeout(timeout, connect=min(timeout, 8.0)),
+    )
+    try:
+        response = await http_client.get(probe_url, headers=headers)
+        code = response.status_code
+        body_snip = response.text[:240].strip()
+        if api_key:
+            body_snip = body_snip.replace(api_key, "***")
+
+        if 200 <= code < 300:
+            model_count: int | None = None
+            try:
+                payload = response.json()
+                if interface_type != "comfyui":
+                    model_count = len(_extract_model_ids(interface_type, payload))
+            except Exception:
+                pass
+            detail = (
+                f"连通正常，已发现 {model_count} 个模型"
+                if model_count is not None
+                else "连通正常（服务响应 HTTP 200）"
+            )
+            return {
+                "ok": True,
+                "health_status": "healthy",
+                "message": detail,
+                "http_status": code,
+                "model_count": model_count,
+            }
+
+        if code in (401, 403):
+            return {
+                "ok": False,
+                "health_status": "auth_failed",
+                "message": f"API 密钥验证失败（HTTP {code}）：{body_snip or '请检查密钥或额度'}",
+                "http_status": code,
+                "model_count": None,
+            }
+
+        if code in (404, 405):
+            if interface_type == "comfyui":
+                return {
+                    "ok": False,
+                    "health_status": "endpoint_error",
+                    "message": f"ComfyUI 地址异常（HTTP {code}）：未找到 /system_stats 接口",
+                    "http_status": code,
+                    "model_count": None,
+                }
+            return {
+                "ok": True,
+                "health_status": "unverified",
+                "message": f"该节点未开放 /models 列表接口（HTTP {code}），将以实际生图结果为准",
+                "http_status": code,
+                "model_count": None,
+            }
+
+        return {
+            "ok": False,
+            "health_status": "unverified",
+            "message": f"服务端返回 HTTP {code}：{body_snip or '请稍后重试'}",
+            "http_status": code,
+            "model_count": None,
+        }
+    except Exception as exc:
+        msg = str(exc) or exc.__class__.__name__
+        if api_key:
+            msg = msg.replace(api_key, "***")
+        return {
+            "ok": False,
+            "health_status": "endpoint_error",
+            "message": f"连接失败：{msg}",
+            "http_status": None,
+            "model_count": None,
+        }
+    finally:
+        if owned_client:
+            await http_client.aclose()

@@ -12,6 +12,7 @@ from src.config import constants, database
 from src.config.encryption import decrypt
 from src.config.providers import adapter_id, model_capabilities
 from src.config.utils import get_thumbnail_path, parse_headers, parse_json_dict
+from src.managers.discovery_manager import classify_generation_error_health
 from src.managers.image_assets import retain_reference
 from src.models.platform_config import PlatformConfig
 from src.models.task import GenerationTask
@@ -202,6 +203,18 @@ class QueueManager:
             else:
                 # legacy dict or missing — wrap into a fresh Diagnostic
                 task.params["_diagnostic"] = Diagnostic.from_dict(raw_diag or {"original": task.error or ""})
+
+            db = self._worker_db or self._db
+            if db and task.source_id:
+                try:
+                    if result.success:
+                        await db.update_source_health(task.source_id, "healthy", "")
+                    else:
+                        classified = classify_generation_error_health(task.error, raw_diag)
+                        if classified is not None:
+                            await db.update_source_health(task.source_id, classified[0], classified[1])
+                except Exception:
+                    pass
 
             await self._save_history(task)
             self._notify(task, "completed" if task.status == "COMPLETED" else "failed")

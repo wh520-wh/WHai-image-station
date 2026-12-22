@@ -122,8 +122,9 @@ whai --no-local "测试提示词"
 whai edit ./hero.png --op resize --format WEBP --edge 1280 --quality 85
 whai edit ./hero.png --op crop --crop 0.1,0.1,0.9,0.9 -o ./hero_crop.png
 
-# 节点管理、自动发现与 Node Profile（支持 JSON 文件或单行 whai://node/v1/... 分享码）
+# 节点管理、连通性测试、自动发现与 Node Profile（支持 JSON 文件或单行 whai://node/v1/... 分享码）
 whai node list
+whai node test
 whai models --configured-only
 whai node add-preset new_api_images --name "MyRelay" --base-url "https://your-relay.example.com/v1"
 whai node set-key "MyRelay" "your-api-key-here"

@@ -13,7 +13,7 @@ from src.cli.local_output import copy_edited_to_dir, copy_generated_to_dir, pars
 from src.config import constants, encryption
 from src.config.providers import INTERFACE_LABELS, PROVIDER_PRESETS, make_preset, model_capabilities
 from src.config.utils import parse_json_dict
-from src.managers.discovery_manager import discover_models
+from src.managers.discovery_manager import discover_models, probe_source_health
 from src.managers.generation_service import (
     edit_local_image,
     generate_image,
@@ -83,16 +83,25 @@ async def _cmd_node_list(args) -> int:
                     "configured": is_source_configured(s),
                     "is_active": bool(s["is_active"]),
                     "allow_agent_call": bool(s.get("allow_agent_call", 1)),
+                    "health_status": s.get("health_status") or "unverified",
+                    "last_checked_at": s.get("last_checked_at") or "",
+                    "last_error": s.get("last_error") or "",
                     "model_count": len(s_models),
                     "upload_mode": parse_json_dict(s.get("upload_config_json")).get("mode", "none"),
                 }
             )
+        health_labels = {
+            "healthy": "健康",
+            "unverified": "未验证",
+            "auth_failed": "密钥异常",
+            "endpoint_error": "地址异常",
+        }
         _print_result(
             result,
             args.json,
             lambda items: "\n".join(
                 f"- {item['name']} [{item['interface_type']}] | "
-                f"{'已就绪' if item['configured'] else '待填密钥'} | "
+                f"{'已就绪' if item['configured'] else '待填密钥'}({health_labels.get(item['health_status'], item['health_status'])}) | "
                 f"{'启用' if item['is_active'] else '停用'} | "
                 f"AI:{'允许' if item['allow_agent_call'] else '禁止'} | "
                 f"{item['model_count']} 个模型 | {item['api_base_url']}"
@@ -272,16 +281,63 @@ async def _cmd_node_discover(args) -> int:
         await db.close()
 
 
+async def _cmd_node_test(args) -> int:
+    db = await open_database(args.db)
+    try:
+        if args.node:
+            targets = [await _find_source(db, args.node)]
+        else:
+            targets = await db.get_sources(active_only=True)
+        if not targets:
+            raise ValueError("没有可测试的激活来源节点。")
+
+        results: list[dict[str, Any]] = []
+        any_failed = False
+        for src in targets:
+            api_key = args.api_key or (
+                encryption.decrypt(src["api_key_encrypted"]) if src.get("api_key_encrypted") else ""
+            )
+            probe = await probe_source_health(src, api_key=api_key)
+            err = "" if probe["ok"] else probe["message"]
+            await db.update_source_health(src["id"], probe["health_status"], err)
+            if not probe["ok"]:
+                any_failed = True
+            results.append(
+                {
+                    "source_id": src["id"],
+                    "name": src["name"],
+                    "interface_type": src["interface_type"],
+                    **probe,
+                }
+            )
+        _print_result(
+            results,
+            args.json,
+            lambda items: "\n".join(
+                f"- {r['name']} [{r['health_status']}]: {r['message']}" for r in items
+            ),
+        )
+        return 1 if any_failed else 0
+    finally:
+        await db.close()
+
+
 async def _cmd_models(args) -> int:
     db = await open_database(args.db)
     try:
         items = await list_available_models(db, agent_only=args.agent_only, configured_only=args.configured_only)
+        health_labels = {
+            "healthy": "健康",
+            "unverified": "未验证",
+            "auth_failed": "密钥异常",
+            "endpoint_error": "地址异常",
+        }
         _print_result(
             items,
             args.json,
             lambda rows: "\n".join(
                 f"- {r['source_name']} / {r['display_name']} ({r['model_id']}) | "
-                f"协议:{r['interface_type']} | {'就绪' if r['configured'] else '缺密钥'} | "
+                f"协议:{r['interface_type']} | {'就绪' if r['configured'] else '缺密钥'}({health_labels.get(r['health_status'], r['health_status'])}) | "
                 f"参考图:{'是' if r['capabilities']['reference'] else '否'}({r['capabilities']['reference_transport']}) | "
                 f"默认:{r['defaults']['size']}"
                 for r in rows
@@ -620,6 +676,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_disc.add_argument("--all", action="store_true", help="显示全部模型（默认仅显示候选图像模型）")
     p_disc.add_argument("--apply", action="store_true", help="将新发现的候选模型直接写入该节点")
 
+    p_test = node_sub.add_parser("test", help="免费只读检测节点连通性与密钥有效性并更新健康状态")
+    p_test.add_argument("node", nargs="?", default="", help="指定节点 ID 或名称（留空则检测全部启用节点）")
+    p_test.add_argument("--api-key", default="", help="可选临时 API Key")
+
     # models
     p_models = sub.add_parser("models", help="列出可用模型与能力声明")
     p_models.add_argument("--agent-only", action="store_true", help="仅显示允许 AI 调用的模型")
@@ -824,6 +884,7 @@ def main(argv: list[str] | None = None) -> int:
                 "import": _cmd_node_import,
                 "export": _cmd_node_export,
                 "discover": _cmd_node_discover,
+                "test": _cmd_node_test,
             }
             return asyncio.run(handlers[args.node_action](args))
         if args.command == "models":

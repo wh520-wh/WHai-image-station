@@ -30,8 +30,8 @@ from src.config.providers import (
 from src.config.utils import parse_headers, safe_int
 from src.managers import image_assets
 from src.managers.batch_ops_manager import BatchOpsManager
-from src.managers.discovery_manager import discover_models
-from src.managers.generation_service import DEFAULT_MCP_MAX_PER_CALL, get_mcp_settings
+from src.managers.discovery_manager import discover_models, probe_source_health
+from src.managers.generation_service import DEFAULT_MCP_MAX_PER_CALL, get_mcp_settings, is_source_configured
 from src.managers.history_manager import HistoryManager
 from src.managers.local_batch_manager import LocalBatchManager
 from src.managers.migration_manager import ExportOptions, ImportOptions, MigrationManager
@@ -340,7 +340,7 @@ class StudioBridge(QObject):
         safe = []
         for source in self._sources:
             item = {k: v for k, v in source.items() if k != "api_key_encrypted"}
-            item["has_key"] = bool(source.get("api_key_encrypted"))
+            item["has_key"] = is_source_configured(source)
             safe.append(item)
         self.update(sources=safe, models=self._models, activeSources=[s for s in safe if s["is_active"]])
         self.selectSource(self._state["sourceId"])
@@ -353,13 +353,7 @@ class StudioBridge(QObject):
         models = [m for m in self._models if m["source_id"] == source_id and m["is_active"]]
         self.update(sourceId=source_id, activeModels=models)
         source = next((s for s in self._sources if s["id"] == source_id), {})
-        self.update(
-            sourceConfigured=bool(
-                source.get("api_key_encrypted")
-                or source.get("auth_preset") == "none"
-                or parse_headers(source.get("custom_headers"))
-            )
-        )
+        self.update(sourceConfigured=is_source_configured(source) if source else False)
         self.selectModel(self._state["modelId"])
 
     @Slot()
@@ -1442,6 +1436,46 @@ class StudioBridge(QObject):
                 self.update(discoveredModels=[m.to_dict() for m in discovered])
                 image_count = sum(1 for m in discovered if m.is_image_candidate)
                 self.message.emit(f"发现 {len(discovered)} 个模型，其中 {image_count} 个候选图像模型。", False)
+            finally:
+                self.update(discoveryBusy=False)
+
+        self.launch(run())
+
+    @Slot("QVariantMap", str)
+    def testSourceConnection(self, source_draft, temp_key=""):
+        if self._state["discoveryBusy"]:
+            return
+        draft = dict(source_draft or {})
+        self.update(discoveryBusy=True)
+
+        async def run():
+            assert self.db
+            try:
+                source_id = str(draft.get("id") or "")
+                saved = await self.db.get_source(source_id) if source_id else None
+                merged_source = {
+                    **(saved or {}),
+                    "id": source_id,
+                    "name": draft.get("name") or (saved["name"] if saved else ""),
+                    "interface_type": draft.get("interface_type") or (saved["interface_type"] if saved else "openai_images"),
+                    "auth_preset": draft.get("auth_preset") or (saved["auth_preset"] if saved else "openai"),
+                    "api_base_url": str(draft.get("api_base_url") or "").strip() or (saved["api_base_url"] if saved else ""),
+                    "proxy": draft.get("proxy") if "proxy" in draft else (saved.get("proxy") if saved else None),
+                    "custom_headers": draft.get("custom_headers")
+                    if "custom_headers" in draft
+                    else (saved.get("custom_headers") if saved else "{}"),
+                }
+                api_key = temp_key.strip() or (
+                    encryption.decrypt(saved["api_key_encrypted"])
+                    if saved and saved.get("api_key_encrypted")
+                    else ""
+                )
+                probe = await probe_source_health(merged_source, api_key=api_key)
+                if saved and source_id:
+                    await self.db.update_source_health(source_id, probe["health_status"], "" if probe["ok"] else probe["message"])
+                    await self.reload_sources()
+                    self._sync_fingerprint = await self.db.get_sync_fingerprint()
+                self.message.emit(probe["message"], not probe["ok"])
             finally:
                 self.update(discoveryBusy=False)
 

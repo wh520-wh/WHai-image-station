@@ -30,12 +30,14 @@ description: >-
 - 本次任务将使用 **WHai Image Station**（注明调用方式：`MCP` 或 `whai CLI`）；
 - 计划使用的 **来源节点、模型名称** 以及 **是否携带参考图**（如为离线修图则说明无需消耗 API 费用）。
 
-### 2. 先查能力再选型
+### 2. 先查健康状态与能力再选型
 如果不确定用户当前配置了哪些节点、模型或能力（如透明背景、参考图编辑、画幅比例、本地 ComfyUI 免费模型），**必须先查询再生成**：
 - MCP：`list_image_models(configured_only=true)`
 - CLI：`whai models --configured-only --json`
 
-选型建议：
+选型与熔断规则：
+- **优先选用返回的 `recommended` 节点或 `health_status = "healthy"` 的模型**；
+- **不要盲目轮询试错**：若节点已标记 `auth_failed`（401/403 密钥错误）或 `endpoint_error`（404/不可达），除非用户明确要求重试，否则不要选用；若当前没有任何健康/待验证节点，立即停止并告知用户具体哪个节点需要更新密钥或运行 `whai node test`；
 - 需要 **透明底 PNG/WebP 图标/贴纸**：优先选择 `capabilities.format = true` 的模型（如 GPT Image 系列）；
 - 需要 **参考图编辑 / 风格迁移 / 角色一致性**：优先选择 `capabilities.reference = true` 的模型（查看 `reference_transport`）；
 - 需要 **零 API 成本本地跑图**：优先选择 `interface_type = "comfyui"` 的本地 ComfyUI 节点；
