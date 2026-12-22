@@ -44,9 +44,18 @@ jobs:
             throw "Packaged application exited with code $($process.ExitCode)."
           }
           $report = Get-Content -LiteralPath (Join-Path $checkDirectory 'report.json') -Raw | ConvertFrom-Json
-          $expectedPages = @('create', 'gallery', 'prompts', 'sources', 'tools', 'settings')
+          $expectedPages = @('create', 'gallery', 'prompts', 'sources', 'tools', 'ai', 'settings')
           if (-not $report.ready -or -not $report.icon_loaded -or -not $report.tools_checked -or -not $report.batch_tools_checked -or -not $report.crop_checked -or -not $report.rotation_checked -or -not $report.storage_checked -or $report.warnings.Count -ne 0 -or ($report.pages -join ',') -ne ($expectedPages -join ',')) {
             throw 'Packaged startup report failed readiness, icon, navigation, local tool or QML warning checks.'
+          }
+          $cliExecutable = (Resolve-Path 'dist/WHai-image-station/whai.exe').Path
+          & $cliExecutable --help | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "Packaged whai.exe --help exited with code $LASTEXITCODE."
+          }
+          & $cliExecutable --db (Join-Path $checkDirectory 'cli-smoke.db') mcp doctor --json | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "Packaged whai.exe mcp doctor exited with code $LASTEXITCODE."
           }
           $secondProcess = Start-Process -FilePath $executable -ArgumentList ('"--smoke-test={0}"' -f $checkDirectory) -PassThru -WindowStyle Hidden
           if (-not $secondProcess.WaitForExit(30000)) {
