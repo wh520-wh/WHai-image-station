@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import io
+import math
 import os
+import shutil
 import tempfile
 import threading
 from pathlib import Path
@@ -40,6 +42,10 @@ class ImageEditInfo(ImageInfo):
 
 def reference_dir() -> Path:
     return Path(constants.GENERATIONS_DIR).parent / "references"
+
+
+def edit_dir() -> Path:
+    return Path(constants.GENERATIONS_DIR).parent / "edits"
 
 
 def _check_image(image):
@@ -163,8 +169,43 @@ def create_thumbnail(path: str):
         _write_thumbnail(image, path)
 
 
-def process_image(path: str, operation: str, output_format: str, edge: int, quality: int) -> ImageEditInfo:
-    if operation not in {"convert", "resize", "compress"}:
+def export_processed_images(images: list[tuple[str, str]], directory: str) -> tuple[int, list[str]]:
+    """Copy results under their source names, reserving new files without overwriting."""
+    folder = Path(directory)
+    folder.mkdir(parents=True, exist_ok=True)
+    exported = 0
+    errors = []
+    suffixes: dict[str, int] = {}
+    for path, name in images:
+        source = Path(path)
+        stem = Path(name).stem
+        key = os.path.normcase(stem + source.suffix)
+        target = None
+        try:
+            with source.open("rb") as original:
+                while True:
+                    suffix = suffixes.get(key, 0)
+                    suffixes[key] = suffix + 1
+                    candidate = folder / (stem + (f"_{suffix}" if suffix else "") + source.suffix)
+                    try:
+                        output = candidate.open("xb")
+                        target = candidate
+                        break
+                    except FileExistsError:
+                        continue
+                with output:
+                    shutil.copyfileobj(original, output)
+            exported += 1
+        except OSError as error:
+            if target is not None:
+                target.unlink(missing_ok=True)
+            errors.append(f"{name}：{error}")
+    return exported, errors
+
+
+def validate_edit_options(operation: str, output_format: str, edge: int, quality: int,
+                          crop: list[float] | None = None, rotation: int = 90) -> str:
+    if operation not in {"convert", "resize", "compress", "crop", "rotate"}:
         raise ValueError("请选择图片处理工具。")
     fmt = output_format.upper()
     if fmt == "JPG":
@@ -175,15 +216,43 @@ def process_image(path: str, operation: str, output_format: str, edge: int, qual
         raise ValueError("品质需要在 1–100 之间。")
     if operation == "resize" and not 64 <= edge <= 8192:
         raise ValueError("最长边需要在 64–8192 像素之间。")
+    if operation == "crop":
+        if (not crop or len(crop) != 4 or any(not math.isfinite(value) for value in crop)
+                or not (0 <= crop[0] < crop[2] <= 1 and 0 <= crop[1] < crop[3] <= 1)):
+            raise ValueError("请在原图上选择有效裁切区域。")
+    if operation == "rotate" and rotation not in {90, 180, 270}:
+        raise ValueError("旋转角度需要为 90、180 或 270 度。")
+    return fmt
+
+
+def edit_output_path(task_id: str, output_format: str) -> str:
+    return str(edit_dir() / (task_id + EXTENSIONS[output_format.upper()]))
+
+
+def process_image(path: str, operation: str, output_format: str, edge: int, quality: int,
+                  crop: list[float] | None = None, rotation: int = 90,
+                  output_path: str | None = None) -> ImageEditInfo:
+    fmt = validate_edit_options(operation, output_format, edge, quality, crop, rotation)
     data, _ = read_image_data(path)
-    folder = Path(constants.GENERATIONS_DIR).parent / "edits"
+    folder = edit_dir()
     folder.mkdir(parents=True, exist_ok=True)
-    target = folder / (uuid4().hex + EXTENSIONS[fmt])
+    target = Path(output_path) if output_path else folder / (uuid4().hex + EXTENSIONS[fmt])
+    if target.parent.resolve() != folder.resolve() or target.exists():
+        raise ValueError("输出位置无效或结果文件已存在。")
     handle, staging = tempfile.mkstemp(dir=folder, suffix=".tmp")
     os.close(handle)
     try:
         with Image.open(io.BytesIO(data)) as original:
             image = ImageOps.exif_transpose(original)
+            if operation == "crop" and crop:
+                left = min(image.width - 1, round(crop[0] * image.width))
+                top = min(image.height - 1, round(crop[1] * image.height))
+                right = max(left + 1, min(image.width, round(crop[2] * image.width)))
+                bottom = max(top + 1, min(image.height, round(crop[3] * image.height)))
+                image = image.crop((left, top, right, bottom))
+            elif operation == "rotate":
+                image = image.transpose({90: Image.Transpose.ROTATE_270, 180: Image.Transpose.ROTATE_180,
+                                         270: Image.Transpose.ROTATE_90}[rotation])
             if operation == "resize":
                 image.thumbnail((edge, edge), Image.Resampling.LANCZOS)
             if fmt == "JPEG":

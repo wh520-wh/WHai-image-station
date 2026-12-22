@@ -54,7 +54,7 @@ $pythonExecutable = (python -c "import sys; print(sys.executable)").Trim()
 
 CI 使用 `QT_QPA_PLATFORM=offscreen` 和 `QT_QUICK_BACKEND=software`。测试通过后构建便携 EXE，再以 `--smoke-test=<临时目录>` 隐藏启动并等待退出；超过 30 秒、退出码非零、报告未就绪、图标未加载、六个页面不完整或出现 QML 警告都会失败。报告作为 `packaged-startup-report` 保存 7 天，便于排查打包问题。这些检查使用隔离数据，不调用真实生图 API，也不创建或发布 Release。
 
-打包启动检查还会用隔离目录中的合成图片执行等比例缩小、WebP 编码并写入作品库，`tools_checked` 必须为真；这验证打包后的图片插件和后台处理链路，不调用服务商。
+打包启动检查用隔离目录中的两张合成图片执行批量 WebP 缩放、裁切、旋转、作品库保存与存储扫描，`tools_checked`、`batch_tools_checked`、`crop_checked`、`rotation_checked`、`storage_checked` 必须为真。随后再次启动同一个 EXE 和隔离数据库，`restored_batch_count` 必须为 2，验证正常退出后的批次恢复。这些操作不调用服务商，也不操作用户的图片目录。
 
 Qt 依赖固定为已验证版本，其他依赖按 `pyproject.toml` 的版本范围安装；CI 验证的是当次解析出的环境，不能替代完整依赖锁定。
 
@@ -90,11 +90,15 @@ QML 页面通过 Loader 切换，持久化和草稿状态保留在 StudioBridge�
 
 ## 添加新平台适配器
 
-图片文件的通用行为集中在 `src/managers/image_assets.py`：参考图文件按内容保留副本，结果处理、缩略图与备份共用格式规则。设置中的引用字段与旧数据迁移由 `reference_manager.py` 管理，应用初始化只迁移一次。本地处理记录通过 `HistoryManager.save_local_edit()` 保存，Qt 桥接层不构造历史表字段。工具支持单图转换、最长边缩小和压缩；耗时工作通过 `asyncio.to_thread` 执行，界面使用独立的 `toolBusy` 状态。
+图片文件规则集中在 `src/managers/image_assets.py`：参考图按内容保留副本，结果处理、缩略图与备份共用格式规则。参考字段与旧数据迁移由 `reference_manager.py` 管理，应用初始化只迁移一次。本地处理记录通过 `HistoryManager.save_local_edit()` 保存，Qt 桥接层不构造历史表字段。LocalBatchManager 管理批次、参数、预留输出路径、稳定历史标识和 schema v4 状态，耗时文件工作通过 `asyncio.to_thread` 执行。新增操作需要同时更新文件参数校验、批次快照与 QML 控件。恢复测试位于 `tests/managers/test_local_batch_manager.py`，文件与 UI 回归分别位于 `tests/managers/test_image_assets.py`、`tests/test_quick_frontend.py`。
+
+StorageManager 的扫描和清理范围固定在四类图片管理目录。引用读取失败必须终止扫描，不得按空引用集合清理；清理只接受本次预览过且未变化的文件，并再次检查数据库及活动引用。移动前落盘回收清单，撤销不得覆盖已有文件，链接和目录联接不可跟随。相关回归位于 `tests/managers/test_storage_manager.py`。
+
+性能检查使用 `python tools/benchmark.py --output .imageMaker/performance.json`，默认测量三次源码进程启动、1 万条历史与 200 张 4096×3072 大图；每类工作负载在独立进程运行。优先在没有其他重负载时执行。新增依赖或图片处理后可用同样参数比较，保留原始 JSON 和环境说明。计时器调度、软件渲染呈现间隔、进程峰值工作集各有独立含义，见 [性能基线](performance-baseline.md)。
 
 队列工作线程在 asyncio.Event 上等待，入队、并发额度变化和任务完成时唤醒。跨线程完成等待使用 Future；取消观察者不会取消实际任务。界面通过排队的 Qt 信号在主线程接收状态快照，流程不直接轮询任务对象。`schedule_async` 的短间隔推进仍仅在 UI 协程活动时运行。
 
-备份 v3 将参考图写入 `references/`，按内容去重，导入时恢复托管路径；v1/v2 仍可读。旧备份中的不可用外部路径保留以供用户重新选择，无法恢复不存在于归档里的图片。为保护共享引用，参考副本暂不自动回收。
+备份 v3 将参考图写入 `references/`，按内容去重，导入时恢复托管路径；v1/v2 仍可读。旧备份中的不可用外部路径保留以供用户重新选择，无法恢复不存在于归档里的图片。本地批次和回收区使用本机文件路径，不包含在便携备份中。未引用参考副本可以通过设置页预览并选择清理，不能按历史删除事件直接回收。
 
 1. 在 `src/adapters/` 创建 `xxx_adapter.py`
 2. 继承 `BaseAdapter`，实现 `get_params_schema`、`validate_config`、`generate`

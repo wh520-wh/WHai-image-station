@@ -117,15 +117,16 @@ class ImageMakerApp(QApplication):
             self._engine = None
 
     async def _cleanup(self):
+        # Finish the current local image and its history write before cancelling UI work.
+        if self._bridge:
+            await self._bridge.shutdown()
         current = asyncio.current_task()
         pending = [task for task in asyncio.all_tasks() if task is not current]
         for task in pending:
             task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
-        if self._bridge:
-            await self._bridge.shutdown()
-        elif self._main_window:
+        if self._main_window:
             await self._main_window.task_chain_manager.shutdown()
         queue_mgr = QueueManager.get_instance()
         await queue_mgr.stop()

@@ -1,0 +1,115 @@
+{
+  "environment": {
+    "os": "Windows 11",
+    "python": "3.12.7",
+    "qt": "6.11.1",
+    "pillow": "12.2.0",
+    "cpuCount": 32,
+    "platform": "offscreen",
+    "renderBackend": "software"
+  },
+  "startup": [
+    {
+      "memoryBytes": {
+        "current": 107446272,
+        "peak": 107446272
+      },
+      "processToReadySeconds": 2.507
+    },
+    {
+      "memoryBytes": {
+        "current": 107212800,
+        "peak": 107212800
+      },
+      "processToReadySeconds": 2.421
+    },
+    {
+      "memoryBytes": {
+        "current": 107532288,
+        "peak": 107532288
+      },
+      "processToReadySeconds": 2.423
+    }
+  ],
+  "database": {
+    "records": 10000,
+    "memoryBytes": {
+      "current": 44904448,
+      "peak": 44904448
+    },
+    "first_page_ms": {
+      "samples": 30,
+      "p50": 0.871,
+      "p95": 1.162,
+      "max": 1.173
+    },
+    "keyword_search_ms": {
+      "samples": 30,
+      "p50": 5.055,
+      "p95": 5.51,
+      "max": 5.54
+    },
+    "last_page_ms": {
+      "samples": 30,
+      "p50": 8.264,
+      "p95": 9.374,
+      "max": 9.991
+    }
+  },
+  "gallery": {
+    "totalRecords": 10000,
+    "loadedRecords": 240,
+    "scrollSteps": 180,
+    "forcedFrameRequests": true,
+    "uiTimerIntervalMs": {
+      "samples": 197,
+      "p50": 17.094,
+      "p95": 19.282,
+      "max": 21.755
+    },
+    "frameIntervalMs": {
+      "samples": 191,
+      "p50": 17.262,
+      "p95": 19.82,
+      "max": 28.275
+    },
+    "memoryBytes": {
+      "current": 164380672,
+      "peak": 168529920
+    },
+    "warnings": []
+  },
+  "batch": {
+    "images": 200,
+    "inputSize": [
+      4096,
+      3072
+    ],
+    "inspectionSeconds": 11.608,
+    "processingSeconds": 100.007,
+    "imagesPerSecond": 2.0,
+    "uiTimerIntervalMs": {
+      "samples": 6974,
+      "p50": 15.996,
+      "p95": 16.804,
+      "max": 41.342
+    },
+    "sampledWorkloadPeakBytes": 273440768,
+    "memoryBytes": {
+      "current": 162590720,
+      "peak": 274227200
+    },
+    "qmlLoaded": true,
+    "warnings": [],
+    "viewport": [
+      1320,
+      860
+    ]
+  },
+  "limits": [
+    "Synthetic gradient images and history; no paid APIs or user data.",
+    "Startup includes subprocess creation and imports; readiness is polled at 10 ms. OS disk caches are not flushed.",
+    "UI timer intervals measure event-loop scheduling, not input latency. Frame intervals depend on the selected renderer.",
+    "Process peak working set includes setup; batch sampled peak covers inspection and processing at 16 ms intervals."
+  ]
+}

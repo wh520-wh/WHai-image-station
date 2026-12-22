@@ -22,7 +22,7 @@ ApplicationWindow {
     palette.highlight: Theme.accent
     palette.highlightedText: Theme.accentText
     property string currentPage: "create"
-    readonly property bool modalOpen: viewer.visible || confirmDialog.visible
+    readonly property bool modalOpen: viewer.visible || confirmDialog.visible || s.storageBusy
     property var visitedPages: ["create"]
     onCurrentPageChanged: if (visitedPages.indexOf(currentPage) < 0)
         visitedPages = visitedPages.concat([currentPage])
@@ -60,6 +60,12 @@ ApplicationWindow {
             file: "ToolsPage"
         },
         {
+            id: "ai",
+            label: "AI 接入",
+            icon: "bolt",
+            file: "AiIntegrationPage"
+        },
+        {
             id: "settings",
             label: "设置",
             icon: "settings",
@@ -93,6 +99,7 @@ ApplicationWindow {
         }
     }
     RowLayout {
+        enabled: !s.storageBusy
         anchors.fill: parent
         spacing: 0
         Rectangle {
@@ -583,7 +590,7 @@ ApplicationWindow {
                         width: parent.width
                         spacing: 16
                         Caption {
-                            text: viewer.record.modelText || ""
+                            text: (viewer.record.modelText || "") + (viewer.record.originText ? " · " + viewer.record.originText : "")
                         }
                         TextArea {
                             text: viewer.record.prompt || ""

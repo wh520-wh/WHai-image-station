@@ -93,6 +93,27 @@ class BaseAdapter(ABC):
             for key, value in (headers or {}).items()
         }
 
+    def redact_secrets(self, text: str, config: PlatformConfig | None = None) -> str:
+        """Scrub API keys and sensitive header values from diagnostic/error messages."""
+        if not text or not config:
+            return text
+        cleaned = text
+        secrets: list[str] = []
+        if config.api_key:
+            secrets.append(config.api_key)
+        for header_dict in (config.custom_headers, (config.upload_config or {}).get("headers")):
+            if isinstance(header_dict, dict):
+                for key, val in header_dict.items():
+                    if (
+                        isinstance(val, str)
+                        and len(val) >= 6
+                        and any(w in str(key).lower() for w in ("authorization", "key", "token", "secret", "cookie"))
+                    ):
+                        secrets.append(val)
+        for secret in sorted(set(secrets), key=len, reverse=True):
+            cleaned = cleaned.replace(secret, "***")
+        return cleaned
+
     def report_error(
         self,
         category: Category,

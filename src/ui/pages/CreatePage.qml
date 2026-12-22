@@ -121,7 +121,7 @@ Item {
                     ScrollView {
                         id: promptScroll
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 180
+                        Layout.preferredHeight: 152
                         clip: true
                         contentWidth: availableWidth
                         MTextArea {
@@ -229,6 +229,7 @@ Item {
                         iconName: "settings"
                         quiet: true
                         checkable: true
+                        Layout.bottomMargin: 6
                     }
                     ColumnLayout {
                         visible: advanced.checked

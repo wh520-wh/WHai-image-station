@@ -19,6 +19,7 @@ class GenerationTask:
     negative_prompt: str = ""
     params: "dict[str, Any]" = field(default_factory=dict)
     reference_image_path: str | None = None
+    origin: str = "desktop"
     status: str = "WAITING"
     result_paths: list = field(default_factory=list)
     error: str | None = None
@@ -38,6 +39,7 @@ class GenerationTask:
             "negative_prompt": self.negative_prompt,
             "params": deepcopy(self.params),
             "reference_image_path": self.reference_image_path,
+            "origin": self.origin,
             "status": self.status,
             "result_paths": list(self.result_paths),
             "error": self.error,
@@ -57,6 +59,7 @@ class GenerationTask:
             negative_prompt=data.get("negative_prompt", ""),
             params=data.get("params", {}),
             reference_image_path=data.get("reference_image_path"),
+            origin=data.get("origin", "desktop"),
             status=data.get("status", "WAITING"),
             result_paths=data.get("result_paths", []),
             error=data.get("error"),

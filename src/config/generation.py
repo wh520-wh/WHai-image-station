@@ -1,11 +1,15 @@
-"""Shared generation options for interactive drafts and saved workflows."""
+"""Shared generation options for interactive drafts, CLI, MCP, and saved workflows."""
+
+from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 
 from src.config.providers import model_capabilities
 
 
-def _integer(value, label: str) -> int:
+def _integer(value: Any, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         raise ValueError(f"{label}请填写整数。")
     try:
@@ -17,17 +21,42 @@ def _integer(value, label: str) -> int:
     return result
 
 
-def generation_options(interface_type: str, model_id: str, draft: dict) -> dict:
+def is_http_url(value: str) -> bool:
+    parsed = urlsplit(value.strip())
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def generation_options(
+    interface_type: str,
+    model_id: str,
+    draft: dict[str, Any],
+    *,
+    capabilities: dict[str, Any] | None = None,
+    capabilities_overrides: dict[str, Any] | str | None = None,
+    reference_image_enabled: bool | None = None,
+    strict_reference: bool = False,
+) -> dict[str, Any]:
     """Validate supported options without imposing unknown relay/provider limits."""
-    caps = model_capabilities(interface_type, model_id)
-    size = str(draft.get("size") or caps["sizes"][0]).strip().replace("×", "x").lower()
-    if caps["custom_size"]:
+    caps = capabilities or model_capabilities(
+        interface_type,
+        model_id,
+        overrides=capabilities_overrides,
+        reference_image_enabled=reference_image_enabled,
+    )
+    raw_size = str(draft.get("size") or caps["sizes"][0]).strip().replace("×", "x")
+    size_lookup = {s.lower(): s for s in caps["sizes"]}
+    if raw_size in caps["sizes"]:
+        size = raw_size
+    elif raw_size.lower() in size_lookup:
+        size = size_lookup[raw_size.lower()]
+    elif caps["custom_size"]:
+        size = raw_size.lower()
         dimensions = size.split("x")
         if len(dimensions) != 2 or not all(
             value.isascii() and value.isdigit() and int(value) > 0 for value in dimensions
         ):
             raise ValueError("尺寸请填写正整数宽高，例如 1280x768。")
-    elif size not in caps["sizes"]:
+    else:
         raise ValueError("当前模型不支持这个画幅，请选择可用的画幅。")
     if interface_type == "bfl" and any(int(value) % 16 or not 256 <= int(value) <= 2048 for value in size.split("x")):
         raise ValueError("FLUX 尺寸须为 16 的倍数，宽高需在 256–2048 之间。")
@@ -35,7 +64,7 @@ def generation_options(interface_type: str, model_id: str, draft: dict) -> dict:
         raise ValueError("MiniMax 提示词不能超过 1500 字符。")
 
     quality = str(draft.get("quality") or caps["qualities"][0]).strip()
-    compatible = interface_type == "custom" or (
+    compatible = interface_type in {"custom", "openai_chat_image", "comfyui"} or (
         interface_type == "openai_images" and not model_id.startswith("gpt-image-")
     )
     if not quality or (not compatible and quality not in caps["qualities"]):
@@ -46,7 +75,8 @@ def generation_options(interface_type: str, model_id: str, draft: dict) -> dict:
         raise ValueError("数量请填写正整数。")
     if len(caps["counts"]) == 1 and count != caps["counts"][0]:
         raise ValueError("当前模型每次只能生成一张图片。")
-    params = {"size": size, "quality": quality, "n": count}
+
+    params: dict[str, Any] = {"size": size, "quality": quality, "n": count}
     seed = draft.get("seed")
     if caps["seed"] and seed is not None and str(seed).strip():
         params["seed"] = _integer(seed, "种子")
@@ -59,9 +89,14 @@ def generation_options(interface_type: str, model_id: str, draft: dict) -> dict:
             if output_format == "jpeg":
                 raise ValueError("透明背景请选择 PNG 或 WebP。")
             params["background"] = "transparent"
+    if isinstance(draft.get("extra_body"), dict) and draft["extra_body"]:
+        params["extra_body"] = dict(draft["extra_body"])
 
-    reference = str(draft.get("reference") or "").strip() if caps["reference"] else ""
-    if reference and not Path(reference).is_file():
+    raw_reference = str(draft.get("reference") or "").strip()
+    if raw_reference and not caps["reference"] and strict_reference:
+        raise ValueError("当前模型未开启参考图支持，请在「来源」的模型能力中启用参考图。")
+    reference = raw_reference if caps["reference"] else ""
+    if reference and not is_http_url(reference) and not Path(reference).is_file():
         raise ValueError("参考图文件不存在，请重新选择。")
     return {
         "params": params,

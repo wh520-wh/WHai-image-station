@@ -205,6 +205,7 @@ ScrollView {
                 }
             }
         }
+        StoragePanel { Layout.fillWidth: true; shell: page.shell }
         RowLayout {
             spacing: 12
             Layout.bottomMargin: 22

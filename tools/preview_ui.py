@@ -55,10 +55,17 @@ def main():
         QTest.qWait(250)
         window.grabWindow().save(str(output / "splash.png"))
         loop.run_until_complete(bridge.initialize(db))
-        for page in ("create", "gallery", "prompts", "sources", "tools", "settings"):
+        for page in ("create", "gallery", "prompts", "sources", "tools", "ai", "settings"):
             window.setProperty("currentPage", page)
-            QTest.qWait(250)
+            QTest.qWait(400 if page == "ai" else 250)
             window.grabWindow().save(str(output / f"{page}.png"))
+        window.setProperty("currentPage", "sources")
+        window.setWidth(1000)
+        window.setHeight(680)
+        QTest.qWait(200)
+        window.grabWindow().save(str(output / "sources_compact.png"))
+        window.setWidth(1320)
+        window.setHeight(860)
         window.setProperty("currentPage", "create")
         bridge.update(dark=True)
         QTest.qWait(200)
@@ -70,6 +77,7 @@ def main():
         window.grabWindow().save(str(output / "compact.png"))
         window.close()
         bridge._timer.stop()
+        bridge._sync_timer.stop()
         loop.run_until_complete(db.close())
         del engine
         app.processEvents()

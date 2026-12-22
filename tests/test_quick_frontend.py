@@ -144,6 +144,444 @@ def test_reusing_local_edit_opens_tools_without_changing_generation_draft(quick_
     assert not warnings
 
 
+def tool_images(tmp_path, count=3):
+    from PIL import Image
+
+    paths = []
+    for index in range(count):
+        path = tmp_path / f"batch-{index}.png"
+        Image.new("RGBA", (320, 200), (40 + index * 20, 93, 69, 120)).save(path)
+        paths.append(str(path))
+    return paths
+
+
+def test_crop_drag_rotation_and_output_presets_in_real_qml(quick_studio, qtbot, tmp_path):
+    import os
+
+    from PySide6.QtCore import Q_ARG, QMetaObject, QPointF, Qt
+    from PySide6.QtTest import QTest
+
+    bridge, root, _, warnings = quick_studio
+    path = tool_images(tmp_path, 1)[0]
+    original = Path(path).read_bytes()
+    root.setProperty("currentPage", "tools")
+    bridge.loadToolImage(path)
+    qtbot.waitUntil(lambda: not bridge.state["toolLoading"])
+    page = root.property("activePageLoader").property("item")
+
+    def control(name):
+        pending = [page]
+        while pending:
+            item = pending.pop()
+            if item.objectName() == name:
+                return item
+            pending.extend(item.childItems())
+        raise AssertionError(name)
+
+    def click(name):
+        item = control(name)
+        point = item.mapToScene(QPointF(item.width() / 2, item.height() / 2)).toPoint()
+        QTest.mouseClick(root, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+
+    click("tool_crop")
+    editor = control("toolCropEditor")
+    draw = control("cropDrawArea")
+    qtbot.waitUntil(lambda: draw.width() > 0)
+    start = draw.mapToScene(QPointF(draw.width() * 0.2, draw.height() * 0.25)).toPoint()
+    end = draw.mapToScene(QPointF(draw.width() * 0.8, draw.height() * 0.75)).toPoint()
+    QTest.mousePress(root, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
+    QTest.mouseMove(root, end, 30)
+    QTest.mouseRelease(root, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, end)
+    area = editor.property("crop").toVariant()
+    assert area == pytest.approx([0.2, 0.25, 0.8, 0.75], abs=0.02)
+    click("runImageTool")
+    qtbot.waitUntil(lambda: not bridge.state["toolBusy"])
+    result = bridge.state["toolResult"]
+    assert result["recordSaved"]
+    assert result["width"] == round(320 * area[2]) - round(320 * area[0])
+    assert result["height"] == round(200 * area[3]) - round(200 * area[1])
+    click("tool_rotate")
+    click("runImageTool")
+    qtbot.waitUntil(lambda: not bridge.state["toolBusy"])
+    assert (bridge.state["toolResult"]["width"], bridge.state["toolResult"]["height"]) == (200, 320)
+    preset = control("toolPreset")
+    preset.setProperty("currentIndex", 1)
+    QMetaObject.invokeMethod(preset, "activated", Q_ARG(int, 1))
+    click("runImageTool")
+    qtbot.waitUntil(lambda: not bridge.state["toolBusy"])
+    assert bridge.state["toolOptions"] == {"operation": "resize", "output_format": "WEBP", "edge": 1920, "quality": 82}
+    assert bridge.state["toolResult"]["format"] == "WEBP"
+    assert Path(path).read_bytes() == original
+    artifacts = os.environ.get("WHAI_UI_ARTIFACTS")
+    if artifacts:
+        click("tool_crop")
+        qtbot.wait(100)
+        for name, dark, width, height in (("crop-light", False, 1320, 880), ("crop-dark", True, 1320, 880), ("crop-compact", False, 1000, 680)):
+            root.setWidth(width)
+            root.setHeight(height)
+            bridge.update(dark=dark, reducedMotion=True)
+            qtbot.wait(150)
+            root.grabWindow().save(str(Path(artifacts) / (name + ".png")))
+    assert not warnings
+
+
+def test_storage_ui_scan_cleanup_and_undo_use_isolated_files(quick_studio, qtbot, tmp_path):
+    import os
+    import time
+
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtTest import QTest
+
+    bridge, root, _, warnings = quick_studio
+    folder = tmp_path / "references"
+    folder.mkdir()
+    orphan = folder / "unused.png"
+    orphan.write_bytes(b"unused old file")
+    old = time.time() - 2 * 86400
+    os.utime(orphan, (old, old))
+    root.setProperty("currentPage", "settings")
+    qtbot.wait(60)
+    bridge.scanStorage()
+    qtbot.waitUntil(lambda: not bridge.state["storageBusy"])
+    assert len(bridge.state["storageReport"]["candidates"]) == 1
+    page = root.property("activePageLoader").property("item")
+    flickable = page.property("contentItem")
+    qtbot.wait(100)
+    flickable.setProperty("contentY", max(0, page.property("contentHeight") - flickable.property("height")))
+    qtbot.wait(100)
+    panel = page.findChild(QQuickItem, "storagePanel")
+    pending = [panel]
+    checkbox = None
+    while pending:
+        item = pending.pop()
+        if item.objectName() == "storageCandidate_0":
+            checkbox = item
+            break
+        pending.extend(item.childItems())
+    assert checkbox
+    point = checkbox.mapToScene(QPointF(15, checkbox.height() / 2)).toPoint()
+    QTest.mouseClick(root, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+    assert panel.property("selected").toVariant() == []
+    bridge.update(reducedMotion=True)
+    assert panel.property("selected").toVariant() == []  # Unrelated state updates must not reset selection.
+    QTest.mouseClick(root, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+    assert panel.property("selected").toVariant() == [str(orphan)]
+    artifacts = os.environ.get("WHAI_UI_ARTIFACTS")
+    if artifacts:
+        for name, dark, width, height in (("storage-preview-light", False, 1320, 880), ("storage-preview-dark", True, 1320, 880), ("storage-preview-compact", False, 1000, 680)):
+            root.setWidth(width)
+            root.setHeight(height)
+            bridge.update(dark=dark)
+            qtbot.wait(100)
+            flickable.setProperty("contentY", max(0, page.property("contentHeight") - flickable.property("height")))
+            qtbot.wait(50)
+            root.grabWindow().save(str(Path(artifacts) / (name + ".png")))
+    bridge.quarantineStorage([str(orphan)])
+    qtbot.waitUntil(lambda: not bridge.state["storageBusy"])
+    assert not orphan.exists()
+    assert bridge.state["storageReport"]["restoreCount"] == 1
+    bridge.restoreStorage()
+    qtbot.waitUntil(lambda: not bridge.state["storageBusy"])
+    assert orphan.read_bytes() == b"unused old file"
+    if artifacts:
+        root.setWidth(1320)
+        root.setHeight(880)
+        qtbot.wait(50)
+        flickable.setProperty("contentY", max(0, page.property("contentHeight") - flickable.property("height")))
+        for name, dark in (("storage-light", False), ("storage-dark", True)):
+            bridge.update(dark=dark)
+            qtbot.wait(100)
+            root.grabWindow().save(str(Path(artifacts) / (name + ".png")))
+    assert not warnings
+
+
+def test_batch_images_deduplicate_show_errors_and_retry_repaired_input(quick_studio, qtbot, tmp_path, monkeypatch):
+    import os
+
+    from PIL import Image
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtTest import QTest
+
+    bridge, root, _, warnings = quick_studio
+    paths = tool_images(tmp_path, 2)
+    broken = tmp_path / "broken.png"
+    broken.write_bytes(b"not an image")
+    before = [Path(path).read_bytes() for path in paths]
+    root.setProperty("currentPage", "tools")
+    monkeypatch.setattr("src.desktop.QFileDialog.getOpenFileNames", lambda *args: (paths + [str(broken)], ""))
+    bridge.chooseToolImage()
+    qtbot.waitUntil(lambda: not bridge.state["toolLoading"])
+    bridge.loadToolImages([QUrl.fromLocalFile(paths[0]).toString(), str(Path(paths[1]).parent / "." / Path(paths[1]).name)])
+    assert bridge.state["toolTotal"] == 3
+    assert bridge.state["toolFailed"] == 1
+    qtbot.wait(100)
+    page = root.property("activePageLoader").property("item")
+    pending = [page]
+    button = None
+    while pending:
+        item = pending.pop()
+        if item.objectName() == "runImageTool":
+            button = item
+            break
+        pending.extend(item.childItems())
+    assert button and button.property("enabled")
+    point = button.mapToScene(QPointF(button.width() / 2, button.height() / 2)).toPoint()
+    QTest.mouseClick(root, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+    qtbot.waitUntil(lambda: not bridge.state["toolBusy"])
+    assert bridge.state["toolCompleted"] == 2
+    assert bridge.state["toolFailed"] == 1
+    assert bridge.state["galleryTotal"] == 2
+    assert len({item["result"]["path"] for item in bridge.tools.records if item["result"]}) == 2
+    assert before == [Path(path).read_bytes() for path in paths]
+    bridge.selectToolImage(2)
+    assert bridge.state["toolError"]
+    Image.new("RGB", (80, 60), "green").save(broken)
+    bridge.retryImageTools("convert", "JPEG", 1024, 85)
+    qtbot.waitUntil(lambda: not bridge.state["toolBusy"])
+    assert bridge.state["toolCompleted"] == 3
+    assert bridge.state["toolFailed"] == 0
+    assert bridge.state["galleryTotal"] == 3
+    assert bridge.state["toolResult"]["recordSaved"]
+    exported = tmp_path / "exported"
+    exported.mkdir()
+    monkeypatch.setattr("src.desktop.QFileDialog.getExistingDirectory", lambda *args: str(exported))
+    bridge.exportImageTools()
+    qtbot.waitUntil(lambda: not bridge.state["toolExporting"])
+    assert len(list(exported.iterdir())) == 3
+    assert (exported / "batch-0.png").read_bytes() == Path(bridge.tools.records[0]["result"]["path"]).read_bytes()
+    artifacts = os.environ.get("WHAI_UI_ARTIFACTS")
+    if artifacts:
+        output = Path(artifacts)
+        output.mkdir(parents=True, exist_ok=True)
+        qtbot.wait(4100)
+        bridge.selectToolImage(0)
+        for name, dark, width, height in (("batch-light", False, 1320, 880), ("batch-dark", True, 1320, 880),
+                                         ("batch-compact", False, 1000, 680)):
+            root.setWidth(width)
+            root.setHeight(height)
+            bridge.update(dark=dark, reducedMotion=True)
+            qtbot.wait(200)
+            root.grabWindow().save(str(output / (name + ".png")))
+    bridge.removeToolImage(0)
+    assert bridge.state["toolTotal"] == 2 and bridge.state["toolCompleted"] == 2
+    bridge.clearToolImages()
+    assert bridge.tools.rowCount() == 0
+    assert not bridge.state["toolInput"] and not bridge.state["toolResult"]
+    assert bridge.state["galleryTotal"] == 3  # Removing inputs does not delete completed works.
+    assert not warnings
+
+
+def test_batch_retry_reuses_unsaved_file_and_keeps_original_settings(quick_studio, qtbot, tmp_path, monkeypatch):
+    from src.managers import image_assets
+
+    bridge, _, _, warnings = quick_studio
+    paths = tool_images(tmp_path)
+    bridge.loadToolImages(paths)
+    qtbot.waitUntil(lambda: not bridge.state["toolLoading"])
+    process = image_assets.process_image
+    save = bridge.db.save_generation_history
+    calls = []
+    failures = {"process": True, "save": True}
+
+    def process_with_failure(path, **options):
+        calls.append((path, dict(options)))
+        if path == paths[0] and failures["process"]:
+            failures["process"] = False
+            raise OSError("temporary encoder failure")
+        return process(path, **options)
+
+    async def save_with_failure(record):
+        if record["prompt"].endswith("batch-1.png") and failures["save"]:
+            failures["save"] = False
+            raise RuntimeError("temporary database failure")
+        await save(record)
+
+    monkeypatch.setattr(image_assets, "process_image", process_with_failure)
+    monkeypatch.setattr(bridge.db, "save_generation_history", save_with_failure)
+    bridge.runImageTool("resize", "JPEG", 160, 79)
+    qtbot.waitUntil(lambda: not bridge.state["toolBusy"])
+    assert [item["status"] for item in bridge.tools.records] == ["failed", "failed", "completed"]
+    kept = bridge.tools.records[1]["result"]["path"]
+    assert Path(kept).is_file()
+    assert bridge.state["galleryTotal"] == 1
+    bridge.retryImageTools("resize", "PNG", 0, 10)  # Stored per-item settings govern retries.
+    qtbot.waitUntil(lambda: not bridge.state["toolBusy"])
+    assert len(calls) == 4
+    assert bridge.tools.records[1]["result"]["path"] == kept
+    assert all(item["result"]["format"] == "JPEG" for item in bridge.tools.records)
+    assert all(item["result"]["width"] == 160 for item in bridge.tools.records)
+    assert all(options["quality"] == 79 for _, options in calls)
+    assert bridge.state["galleryTotal"] == bridge.state["toolCompleted"] == 3
+    assert len(list((tmp_path / "edits").iterdir())) == 3
+    assert not warnings
+
+
+@pytest.mark.parametrize("closing", [False, True])
+def test_batch_stop_and_shutdown_finish_current_file_before_stopping(quick_studio, qtbot, tmp_path, monkeypatch, closing):
+    from src.config.event_loop import schedule_async
+    from src.managers import image_assets
+
+    bridge, _, _, warnings = quick_studio
+    paths = tool_images(tmp_path)
+    bridge.loadToolImages(paths)
+    qtbot.waitUntil(lambda: not bridge.state["toolLoading"])
+    entered, release = threading.Event(), threading.Event()
+    process = image_assets.process_image
+    calls = []
+
+    def controlled_process(path, **options):
+        calls.append(path)
+        if path == paths[0]:
+            entered.set()
+            assert release.wait(5)
+        return process(path, **options)
+
+    monkeypatch.setattr(image_assets, "process_image", controlled_process)
+    bridge.runImageTool("resize", "WebP", 160, 85)
+    try:
+        qtbot.waitUntil(entered.is_set)
+        bridge.runImageTool("convert", "JPEG", 1024, 85)
+        bridge.loadToolImage(paths[1])
+        bridge.removeToolImage(0)
+        bridge.clearToolImages()
+        assert bridge.state["toolTotal"] == 3
+        if closing:
+            shutdown = schedule_async(bridge.shutdown())
+            qtbot.waitUntil(lambda: bridge.state["toolStopRequested"])
+            assert not shutdown.done()
+        else:
+            bridge.stopImageTools()
+        release.set()
+        qtbot.waitUntil(lambda: not bridge.state["toolBusy"])
+        if closing:
+            qtbot.waitUntil(shutdown.done)
+            assert not shutdown.cancelled() and shutdown.exception() is None
+        assert calls == [paths[0]]
+        assert [item["status"] for item in bridge.tools.records] == ["completed", "cancelled", "cancelled"]
+        assert bridge.state["galleryTotal"] == 1
+        assert bridge.tools.records[0]["result"]["recordSaved"]
+        if not closing:
+            bridge.runImageTool("resize", "WebP", 160, 85)
+            qtbot.waitUntil(lambda: not bridge.state["toolBusy"])
+            assert calls == paths
+            assert bridge.state["galleryTotal"] == 3
+        else:
+            bridge.runImageTool("resize", "WebP", 160, 85)
+            assert not bridge.state["toolBusy"]
+    finally:
+        release.set()
+    assert not warnings
+
+
+def test_batch_invalid_options_do_not_start_workers(quick_studio, qtbot, tmp_path, monkeypatch):
+    from src.managers import image_assets
+
+    bridge, *_ = quick_studio
+    bridge.loadToolImages(tool_images(tmp_path))
+    qtbot.waitUntil(lambda: not bridge.state["toolLoading"])
+    calls = []
+    monkeypatch.setattr(image_assets, "process_image", lambda *args, **kwargs: calls.append(args))
+    bridge.runImageTool("resize", "PNG", 0, 85)
+    assert not bridge.state["toolBusy"]
+    assert bridge.state["toolError"]
+    assert not calls and not (tmp_path / "edits").exists()
+    assert all(item["status"] == "waiting" for item in bridge.tools.records)
+
+
+def test_stopped_save_retry_can_continue_without_reencoding(quick_studio, qtbot, tmp_path, monkeypatch):
+    from src.managers import image_assets
+
+    bridge, *_ = quick_studio
+    bridge.loadToolImages(tool_images(tmp_path, 2))
+    qtbot.waitUntil(lambda: not bridge.state["toolLoading"])
+    process = image_assets.process_image
+    save = bridge.db.save_generation_history
+    calls = []
+
+    def counted_process(path, **options):
+        calls.append(path)
+        return process(path, **options)
+
+    async def fail_save(record):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(image_assets, "process_image", counted_process)
+    monkeypatch.setattr(bridge.db, "save_generation_history", fail_save)
+    bridge.runImageTool("resize", "JPEG", 160, 85)
+    qtbot.waitUntil(lambda: not bridge.state["toolBusy"])
+    outputs = [item["result"]["path"] for item in bridge.tools.records]
+    entered, release = threading.Event(), threading.Event()
+
+    async def controlled_save(record):
+        if not entered.is_set():
+            entered.set()
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+        await save(record)
+
+    monkeypatch.setattr(bridge.db, "save_generation_history", controlled_save)
+    bridge.retryImageTools()
+    try:
+        qtbot.waitUntil(entered.is_set)
+        bridge.stopImageTools()
+        release.set()
+        qtbot.waitUntil(lambda: not bridge.state["toolBusy"])
+        assert [item["status"] for item in bridge.tools.records] == ["completed", "cancelled"]
+        bridge.runImageTool("resize", "JPEG", 160, 85)
+        qtbot.waitUntil(lambda: not bridge.state["toolBusy"])
+        assert len(calls) == 2
+        assert [item["result"]["path"] for item in bridge.tools.records] == outputs
+        assert bridge.state["galleryTotal"] == 2
+    finally:
+        release.set()
+
+
+def test_batch_gallery_refresh_failure_does_not_resubmit_saved_results(quick_studio, qtbot, tmp_path, monkeypatch):
+    bridge, *_ = quick_studio
+    bridge.loadToolImages(tool_images(tmp_path, 2))
+    qtbot.waitUntil(lambda: not bridge.state["toolLoading"])
+    refresh = bridge.load_gallery
+
+    async def fail_refresh():
+        raise RuntimeError("refresh failed")
+
+    monkeypatch.setattr(bridge, "load_gallery", fail_refresh)
+    bridge.runImageTool("convert", "PNG", 1024, 85)
+    qtbot.waitUntil(lambda: not bridge.state["toolBusy"])
+    assert bridge.state["toolCompleted"] == 2
+    assert bridge.state["toolFailed"] == 0
+    assert "刷新失败" in bridge.state["toolError"]
+    bridge.retryImageTools()
+    get_app_loop().run_until_complete(refresh())
+    assert bridge.state["galleryTotal"] == 2
+    assert len(list((tmp_path / "edits").iterdir())) == 2
+
+
+def test_application_cleanup_waits_for_local_work_before_canceling_tasks():
+    from types import SimpleNamespace
+
+    from src.app import ImageMakerApp
+
+    async def check():
+        completed = []
+
+        async def save_current():
+            await asyncio.sleep(0)
+            completed.append("saved")
+
+        pending = asyncio.create_task(save_current())
+
+        class Bridge:
+            async def shutdown(self):
+                await pending
+
+        app = SimpleNamespace(_bridge=Bridge(), _main_window=None, _db=None)
+        await ImageMakerApp._cleanup(app)
+        assert completed == ["saved"] and not pending.cancelled()
+
+    asyncio.run(check())
+
+
 def test_workflow_preserves_full_settings_until_explicit_replacement(quick_studio, qtbot, tmp_path):
     from PIL import Image
 
@@ -464,6 +902,7 @@ def quick_studio(qapp, qtbot, tmp_path, monkeypatch):
     yield bridge, root, engine, warnings
     root.close()
     bridge._timer.stop()
+    bridge._sync_timer.stop()
     engine.deleteLater()
     qtbot.wait(20)
     loop.run_until_complete(db.close())
@@ -472,7 +911,7 @@ def quick_studio(qapp, qtbot, tmp_path, monkeypatch):
 def test_all_pages_load_and_are_navigable(quick_studio, qtbot):
     bridge, root, engine, warnings = quick_studio
     assert len(bridge.state["sources"]) == 4
-    for page in ("create", "gallery", "prompts", "sources", "tools", "settings"):
+    for page in ("create", "gallery", "prompts", "sources", "tools", "ai", "settings"):
         root.setProperty("currentPage", page)
         qtbot.wait(100)
         loader = root.property("activePageLoader")

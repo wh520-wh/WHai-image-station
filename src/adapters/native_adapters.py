@@ -1,7 +1,7 @@
 """Native image APIs; provider payloads are deliberately kept separate."""
 
 import asyncio
-import base64
+import re
 import time
 from urllib.parse import urlsplit
 
@@ -9,11 +9,18 @@ import httpx
 
 from src.adapters.base import BaseAdapter, GenerationResult
 from src.adapters.errors import Category, Diagnostic, Field
+from src.config.providers import model_capabilities
+from src.managers.upload_manager import ImageUploadService
 from src.models.platform_config import PlatformConfig
 from src.models.task import GenerationTask
 
+_GEMINI_MD_IMG_RE = re.compile(r"!\[[^\]]*\]\(([^)\s]+)\)")
+
 
 class NativeImageAdapter(BaseAdapter):
+    def __init__(self):
+        super().__init__()
+        self._uploader = ImageUploadService()
     def get_params_schema(self) -> dict:
         return {}
 
@@ -36,8 +43,7 @@ class NativeImageAdapter(BaseAdapter):
             original = str(exc)
             if isinstance(exc, httpx.HTTPStatusError):
                 original = f"HTTP {exc.response.status_code}：{exc.response.text[:1000]}"
-            if config.api_key:
-                original = original.replace(config.api_key, "***")
+            original = self.redact_secrets(original, config)
             diagnostic = Diagnostic(
                 category=category,
                 fields=(Field("来源", config.name, ""), Field("模型", config.model_name, "")),
@@ -67,19 +73,31 @@ class GeminiAdapter(NativeImageAdapter):
         return True
 
     async def request_images(self, task: GenerationTask, config: PlatformConfig) -> list[str]:
+        image_size = task.params.get("quality", "1K")
+        if image_size not in model_capabilities("gemini", config.model_name)["qualities"]:
+            raise ValueError("当前模型不支持这个分辨率，请选择可用选项。")
         parts = [{"type": "text", "text": task.prompt}]
         if task.reference_image_path:
-            image, mime_type = await self.reference_data(task.reference_image_path)
-            parts.append({"type": "image", "data": base64.b64encode(image).decode(), "mime_type": mime_type})
+            prepared = await self._uploader.prepare_reference(
+                task.reference_image_path,
+                "base64_json",
+                config,
+                self.get_http_client(config),
+                provider_headers=self.build_headers(config),
+            )
+            parts.append({"type": "image", "data": prepared.base64_data, "mime_type": prepared.mime_type})
         payload = {
             "model": config.model_name,
             "input": parts,
             "response_format": {
                 "type": "image",
                 "aspect_ratio": task.params.get("size", "1:1"),
-                "image_size": task.params.get("quality", "1K"),
+                "image_size": image_size,
             },
         }
+        for extra in (config.capabilities.get("extra_body"), (task.params or {}).get("extra_body")):
+            if isinstance(extra, dict):
+                payload.update(extra)
         response = await self.get_http_client(config).post(
             self.build_url(config.api_base_url, "/interactions"),
             json=payload,
@@ -114,9 +132,15 @@ class MiniMaxAdapter(NativeImageAdapter):
         if task.params.get("seed") not in (None, ""):
             payload["seed"] = int(task.params["seed"])
         if task.reference_image_path:
-            image, mime_type = await self.reference_data(task.reference_image_path)
+            prepared = await self._uploader.prepare_reference(
+                task.reference_image_path,
+                "data_uri",
+                config,
+                self.get_http_client(config),
+                provider_headers=self.build_headers(config),
+            )
             payload["subject_reference"] = [
-                {"type": "character", "image_file": f"data:{mime_type};base64,{base64.b64encode(image).decode()}"}
+                {"type": "character", "image_file": prepared.url or prepared.data_uri}
             ]
         response = await self.get_http_client(config).post(
             self.build_url(config.api_base_url, "/image_generation"),
@@ -168,3 +192,86 @@ class FluxAdapter(NativeImageAdapter):
             if result.get("status") in {"Error", "Failed", "Request Moderated", "Content Moderated"}:
                 raise ValueError(f"FLUX 任务未完成：{result.get('status')}")
         raise httpx.ReadTimeout("FLUX 等待结果超过 5 分钟，请先在服务商处查询任务结果")
+
+
+class GeminiGenerateContentAdapter(NativeImageAdapter):
+    """Classic Gemini :generateContent image endpoint (widely used by New-API / One-API relays)."""
+
+    platform_id = "gemini_generate_content"
+    platform_name = "Google Gemini · generateContent"
+
+    async def validate_config(self, config: PlatformConfig) -> bool:
+        if not await super().validate_config(config):
+            return False
+        try:
+            client = self.get_http_client(config)
+            headers = self.build_headers(config)
+            model_path = config.model_name if config.model_name.startswith("models/") else f"models/{config.model_name}"
+            response = await client.get(self.build_url(config.api_base_url, f"/{model_path}"), headers=headers)
+            if 200 <= response.status_code < 300:
+                return True
+            fallback = await client.get(self.build_url(config.api_base_url, "/models"), headers=headers)
+            return 200 <= fallback.status_code < 300
+        except Exception:
+            return False
+
+    async def request_images(self, task: GenerationTask, config: PlatformConfig) -> list[str]:
+        caps = config.capabilities or model_capabilities("gemini_generate_content", config.model_name)
+        params = task.params or {}
+        image_size = str(params.get("quality") or caps["qualities"][0])
+        aspect_ratio = str(params.get("size") or caps["sizes"][0])
+
+        parts: list[dict] = [{"text": task.prompt}]
+        if task.reference_image_path:
+            if not caps.get("reference", True):
+                raise ValueError("当前模型未开启参考图支持，请在来源的模型能力设置中启用参考图。")
+            prepared = await self._uploader.prepare_reference(
+                task.reference_image_path,
+                "base64_json",
+                config,
+                self.get_http_client(config),
+                provider_headers=self.build_headers(config),
+            )
+            parts.append({"inlineData": {"mimeType": prepared.mime_type, "data": prepared.base64_data}})
+
+        image_config: dict[str, str] = {}
+        if aspect_ratio:
+            image_config["aspectRatio"] = aspect_ratio
+        if image_size and image_size not in {"auto", "default"}:
+            image_config["imageSize"] = image_size
+
+        generation_config: dict = {"responseModalities": ["IMAGE", "TEXT"]}
+        if image_config:
+            generation_config["imageConfig"] = image_config
+
+        payload: dict = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": generation_config,
+        }
+        for extra in (caps.get("extra_body"), params.get("extra_body")):
+            if isinstance(extra, dict):
+                payload.update(extra)
+
+        model_path = config.model_name if config.model_name.startswith("models/") else f"models/{config.model_name}"
+        response = await self.get_http_client(config).post(
+            self.build_url(config.api_base_url, f"/{model_path}:generateContent"),
+            json=payload,
+            headers=self.build_headers(config),
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        refs: list[str] = []
+        for candidate in data.get("candidates") or []:
+            content = candidate.get("content") if isinstance(candidate, dict) else {}
+            for part in (content or {}).get("parts") or []:
+                if not isinstance(part, dict):
+                    continue
+                inline = part.get("inlineData") or part.get("inline_data")
+                if isinstance(inline, dict) and inline.get("data"):
+                    mime = inline.get("mimeType") or inline.get("mime_type") or "image/png"
+                    refs.append(f"data:{mime};base64,{inline['data']}")
+                elif isinstance(part.get("text"), str):
+                    for match in _GEMINI_MD_IMG_RE.findall(part["text"]):
+                        refs.append(match)
+        return refs

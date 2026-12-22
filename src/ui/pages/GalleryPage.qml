@@ -43,12 +43,19 @@ Item {
             }
             MCombo {
                 id: status
+                Layout.preferredWidth: 118
                 model: ["全部记录", "已完成", "失败"]
+                onActivated: debounce.restart()
+            }
+            MCombo {
+                id: originFilter
+                Layout.preferredWidth: 114
+                model: ["全部来源", "桌面", "CLI", "MCP"]
                 onActivated: debounce.restart()
             }
             MButton {
                 text: "刷新"
-                onClicked: studio.searchGallery(search.text, status.currentIndex === 1 ? "COMPLETED" : status.currentIndex === 2 ? "FAILED" : "")
+                onClicked: page.runSearch()
             }
         }
         Rectangle {
@@ -196,6 +203,25 @@ Item {
                                     }
                                 }
                                 Rectangle {
+                                    visible: record.origin && record.origin !== "desktop"
+                                    anchors.left: parent.left
+                                    anchors.top: parent.top
+                                    anchors.margins: 8
+                                    width: originBadge.implicitWidth + 14
+                                    height: 22
+                                    radius: 7
+                                    color: Theme.accentWash
+                                    border.color: Theme.border
+                                    Caption {
+                                        id: originBadge
+                                        anchors.centerIn: parent
+                                        text: record.originText || record.origin
+                                        color: Theme.accent
+                                        font.weight: Font.DemiBold
+                                        font.pixelSize: 10
+                                    }
+                                }
+                                Rectangle {
                                     anchors.right: parent.right
                                     anchors.top: parent.top
                                     anchors.margins: 8
@@ -226,7 +252,7 @@ Item {
                             }
                             Caption {
                                 Layout.fillWidth: true
-                                text: record.modelText + " · " + record.dateText
+                                text: record.modelText + (record.originText ? " · " + record.originText : "") + " · " + record.dateText
                                 elide: Text.ElideRight
                                 maximumLineCount: 1
                                 font.pixelSize: 10
@@ -267,10 +293,15 @@ Item {
             }
         }
     }
+    function runSearch() {
+        var st = status.currentIndex === 1 ? "COMPLETED" : status.currentIndex === 2 ? "FAILED" : "";
+        var orig = originFilter.currentIndex === 1 ? "desktop" : originFilter.currentIndex === 2 ? "cli" : originFilter.currentIndex === 3 ? "mcp" : "";
+        studio.searchGalleryWithOrigin(search.text, st, orig);
+    }
     Timer {
         id: debounce
         interval: 220
-        onTriggered: studio.searchGallery(search.text, status.currentIndex === 1 ? "COMPLETED" : status.currentIndex === 2 ? "FAILED" : "")
+        onTriggered: page.runSearch()
     }
     Dialog {
         id: batchDialog

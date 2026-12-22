@@ -10,8 +10,8 @@ from src.adapters import get_adapter
 from src.adapters.errors import Diagnostic
 from src.config import constants, database
 from src.config.encryption import decrypt
-from src.config.providers import adapter_id
-from src.config.utils import get_thumbnail_path, parse_headers
+from src.config.providers import adapter_id, model_capabilities
+from src.config.utils import get_thumbnail_path, parse_headers, parse_json_dict
 from src.managers.image_assets import retain_reference
 from src.models.platform_config import PlatformConfig
 from src.models.task import GenerationTask
@@ -177,7 +177,7 @@ class QueueManager:
                 return
 
             task.platform_id = adapter_id(config.interface_type)
-            if task.reference_image_path:
+            if task.reference_image_path and not task.reference_image_path.startswith(("http://", "https://")):
                 task.reference_image_path = await asyncio.to_thread(retain_reference, task.reference_image_path)
             adapter = get_adapter(task.platform_id)
             if not adapter:
@@ -246,6 +246,12 @@ class QueueManager:
             await self._fail_task(task, f"平台配置读取失败，请重新保存配置: {exc}")
             return None
 
+        caps = model_capabilities(
+            config_data.get("interface_type", "openai_images"),
+            config_data.get("model_name", ""),
+            overrides=config_data.get("capabilities_json"),
+            reference_image_enabled=config_data.get("reference_image_enabled"),
+        )
         return PlatformConfig(
             id=config_data["id"],
             name=config_data["name"],
@@ -262,6 +268,10 @@ class QueueManager:
             response_format=config_data.get("response_format", "openai"),
             proxy=config_data.get("proxy"),
             is_active=bool(config_data.get("is_active", 1)),
+            capabilities=caps,
+            upload_config=parse_json_dict(config_data.get("upload_config_json")),
+            extra_config=parse_json_dict(config_data.get("extra_config_json")),
+            allow_agent_call=bool(config_data.get("allow_agent_call", 1)),
         )
 
     async def _load_source_model_config(self, task: GenerationTask) -> dict | None:
@@ -294,6 +304,11 @@ class QueueManager:
             "auth_preset": source.get("auth_preset", "openai"),
             "interface_type": source.get("interface_type", "openai_images"),
             "response_format": source.get("response_format", "openai"),
+            "upload_config_json": source.get("upload_config_json", "{}"),
+            "extra_config_json": source.get("extra_config_json", "{}"),
+            "allow_agent_call": source.get("allow_agent_call", 1),
+            "capabilities_json": model.get("capabilities_json", "{}"),
+            "reference_image_enabled": model.get("reference_image_enabled", False),
         }
 
     async def _fail_task(self, task: GenerationTask, error: str):
@@ -353,6 +368,7 @@ class QueueManager:
                     "request_payload": request_payload,
                     "response_summary": response_summary,
                     "diagnostic": diagnostic_dict,
+                    "origin": task.origin or "desktop",
                     "created_at": task.created_at.isoformat(),
                     "completed_at": task.completed_at.isoformat() if task.completed_at else None,
                 }

@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass
@@ -12,6 +13,10 @@ class SourceConfig:
     custom_headers: dict[str, str] = field(default_factory=dict)
     proxy: str | None = None
     is_active: bool = True
+    response_format: str = "openai"
+    upload_config: dict[str, Any] = field(default_factory=dict)
+    extra_config: dict[str, Any] = field(default_factory=dict)
+    allow_agent_call: bool = True
 
 
 @dataclass
@@ -25,3 +30,5 @@ class SourceModel:
     default_n: int = 1
     sort_order: int = 0
     is_active: bool = True
+    reference_image_enabled: bool = False
+    capabilities: dict[str, Any] = field(default_factory=dict)

@@ -11,18 +11,23 @@ def register_adapter(adapter_cls: type[BaseAdapter], platform_id: str | None = N
 
 def init_adapters():
     """初始化适配器注册表（不实例化，按需懒加载）"""
+    from .comfyui_adapter import ComfyUIAdapter
     from .midjourney_adapter import MidjourneyAdapter
-    from .native_adapters import FluxAdapter, GeminiAdapter, MiniMaxAdapter
+    from .native_adapters import FluxAdapter, GeminiAdapter, GeminiGenerateContentAdapter, MiniMaxAdapter
     from .openai_adapter import OpenAIAdapter
+    from .openai_chat_image_adapter import OpenAIChatImageAdapter
     from .stability_adapter import StabilityAdapter
 
     register_adapter(OpenAIAdapter)
     register_adapter(OpenAIAdapter, "custom")
+    register_adapter(OpenAIChatImageAdapter)
     register_adapter(StabilityAdapter)
     register_adapter(MidjourneyAdapter)
     register_adapter(GeminiAdapter)
+    register_adapter(GeminiGenerateContentAdapter)
     register_adapter(MiniMaxAdapter)
     register_adapter(FluxAdapter)
+    register_adapter(ComfyUIAdapter)
 
 
 def get_adapter(platform_id: str) -> BaseAdapter | None:

@@ -19,9 +19,16 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from src.config import constants, encryption
-from src.config.utils import get_thumbnail_path, parse_headers
+from src.config.utils import get_thumbnail_path, parse_json_dict, strip_sensitive_headers
 from src.managers.image_assets import EXTENSIONS, create_thumbnail, read_image_data, store_reference
 from src.managers.reference_manager import get_reference_path, replace_reference_path
+
+MAX_BACKUP_BYTES = 2 * 1024**3
+
+
+def _check_backup_size(archive: zipfile.ZipFile):
+    if sum(info.file_size for info in archive.infolist()) > MAX_BACKUP_BYTES:
+        raise ValueError("备份内容超过 2 GiB 上限，当前版本无法恢复此大小的备份，操作已取消。")
 
 
 @dataclass
@@ -69,13 +76,16 @@ def _password_cipher(password: str, salt: bytes) -> Fernet:
 
 
 def _without_secret_headers(raw) -> str:
-    return json.dumps(
-        {
-            key: value
-            for key, value in parse_headers(raw).items()
-            if not any(word in key.lower() for word in ("key", "token", "secret", "authorization", "cookie"))
-        }
-    )
+    return json.dumps(strip_sensitive_headers(raw), ensure_ascii=False)
+
+
+def _sanitized_upload_config(raw) -> str:
+    cfg = parse_json_dict(raw)
+    if not cfg:
+        return "{}"
+    if "headers" in cfg:
+        cfg["headers"] = strip_sensitive_headers(cfg.get("headers"))
+    return json.dumps(cfg, ensure_ascii=False)
 
 
 class MigrationManager:
@@ -155,6 +165,7 @@ class MigrationManager:
                     for raw in sources:
                         source = {k: v for k, v in raw.items() if k not in {"api_key", "api_key_encrypted"}}
                         source["custom_headers"] = _without_secret_headers(source.get("custom_headers"))
+                        source["upload_config_json"] = _sanitized_upload_config(source.get("upload_config_json"))
                         sanitized_sources.append(source)
                         if options.include_keys and options.key_password:
                             keys[raw["id"]] = {
@@ -162,6 +173,7 @@ class MigrationManager:
                                 if raw.get("api_key_encrypted")
                                 else "",
                                 "headers": raw.get("custom_headers"),
+                                "upload_config_json": raw.get("upload_config_json"),
                             }
                     for name, value in (
                         ("history", saved_history),
@@ -201,6 +213,7 @@ class MigrationManager:
                         },
                     }
                     archive.writestr("manifest.json", json.dumps(manifest))
+                    _check_backup_size(archive)
                 os.replace(staging, target)
             finally:
                 Path(staging).unlink(missing_ok=True)
@@ -223,8 +236,7 @@ class MigrationManager:
         await self.preview(file_path)
         result = ImportResult()
         with zipfile.ZipFile(file_path) as archive:
-            if sum(info.file_size for info in archive.infolist()) > 2 * 1024**3:
-                raise ValueError("备份解压后超过 2 GB，请拆分导入")
+            _check_backup_size(archive)
             archive_members = set(archive.namelist())
 
             async def read_json(name):
@@ -276,8 +288,11 @@ class MigrationManager:
                                 continue
                             secret = keys.get(source["id"])
                             if secret:
-                                source["api_key_encrypted"] = encryption.encrypt(secret["key"])
+                                if secret.get("key"):
+                                    source["api_key_encrypted"] = encryption.encrypt(secret["key"])
                                 source["custom_headers"] = secret.get("headers") or source.get("custom_headers")
+                                if secret.get("upload_config_json"):
+                                    source["upload_config_json"] = secret["upload_config_json"]
                                 result.imported_keys += 1
                             await self.db.save_source(source)
                             result.imported_sources += 1

@@ -1,3 +1,5 @@
+import asyncio
+import json
 import os
 import time
 from urllib.parse import urlsplit
@@ -7,6 +9,7 @@ import httpx
 from src.adapters.errors import Category, Diagnostic, Field
 from src.config import constants
 from src.config.providers import RETIRED_MODELS, model_capabilities
+from src.managers.upload_manager import ImageUploadService
 from src.models.platform_config import PlatformConfig
 from src.models.task import GenerationTask
 
@@ -16,6 +19,10 @@ from .base import BaseAdapter, GenerationResult
 class OpenAIAdapter(BaseAdapter):
     platform_id = "openai"
     platform_name = "GPT Image / OpenAI Compatible"
+
+    def __init__(self):
+        super().__init__()
+        self._uploader = ImageUploadService()
 
     def get_params_schema(self) -> dict:
         return {
@@ -78,27 +85,37 @@ class OpenAIAdapter(BaseAdapter):
         if params.get("style"):
             payload["style"] = params["style"]
         gpt_image = str(payload["model"] or "").startswith("gpt-image-")
-        caps = model_capabilities(config.interface_type if config else "openai_images", str(payload["model"] or ""))
+        caps = (config.capabilities if config and config.capabilities else None) or model_capabilities(
+            config.interface_type if config else "openai_images", str(payload["model"] or "")
+        )
         if gpt_image:
             payload["quality"] = {"standard": "auto", "hd": "high"}.get(
                 str(payload.get("quality") or "auto"), payload.get("quality", "auto")
             )
             payload["size"] = {"1792x1024": "1536x1024", "1024x1792": "1024x1536"}.get(payload["size"], payload["size"])
             payload.pop("style", None)
-            if caps["format"]:
+            if caps.get("format"):
                 for key in ("output_format", "background"):
                     if params.get(key):
                         payload[key] = params[key]
             if payload.get("background") == "transparent" and payload.get("output_format") == "jpeg":
                 raise ValueError("透明背景请选择 PNG 或 WebP 格式")
-        if caps["seed"] and params.get("seed") is not None:
+        elif caps.get("format"):
+            for key in ("output_format", "background"):
+                if params.get(key):
+                    payload[key] = params[key]
+        if caps.get("seed") and params.get("seed") is not None:
             payload["seed"] = params["seed"]
-        if task.negative_prompt and caps["negative"]:
+        if task.negative_prompt and caps.get("negative"):
             payload["negative_prompt"] = task.negative_prompt
+        for extra in (caps.get("extra_body"), params.get("extra_body")):
+            if isinstance(extra, dict):
+                payload.update(extra)
         return payload
 
     async def generate(self, task: GenerationTask, config: PlatformConfig) -> GenerationResult:
         payload = self.build_generation_payload(task, config)
+        caps = config.capabilities or model_capabilities(config.interface_type, config.model_name)
         generation_url = self.build_url(config.api_base_url, "/images/generations", config)
         headers = self.build_headers(config)
         source_info = {
@@ -109,20 +126,51 @@ class OpenAIAdapter(BaseAdapter):
         started_at = time.perf_counter()
         try:
             if config.model_name in RETIRED_MODELS and urlsplit(config.api_base_url).hostname == "api.openai.com":
-                raise ValueError("DALL·E 2/3 已退役，请在来源设置中选择 GPT Image 模型")
+                raise ValueError(f"官方模型 {config.model_name} 已退役，请在来源设置中选择可用的 GPT Image 模型")
             client = self.get_http_client(config)
             if task.reference_image_path:
-                if config.interface_type != "openai_images" or not config.model_name.startswith("gpt-image-"):
-                    raise ValueError("当前模型不支持参考图编辑，请选择 GPT Image 模型")
-                generation_url = self.build_url(config.api_base_url, "/images/edits", config)
-                image_bytes, mime_type = await self.reference_data(task.reference_image_path)
-                headers.pop("Content-Type", None)
-                response = await client.post(
-                    generation_url,
-                    data={key: str(value) for key, value in payload.items()},
-                    files={"image": (os.path.basename(task.reference_image_path), image_bytes, mime_type)},
-                    headers=headers,
+                if not caps.get("reference"):
+                    raise ValueError("当前模型未开启参考图编辑，请在来源的模型能力设置中启用参考图支持")
+                transport = str(caps.get("reference_transport") or "multipart")
+                ref_field = str(caps.get("reference_field") or "image")
+                edit_endpoint = str(caps.get("edit_endpoint") or "/images/edits")
+                prepared = await self._uploader.prepare_reference(
+                    task.reference_image_path,
+                    transport,
+                    config,
+                    client,
+                    provider_headers=headers,
                 )
+                if transport == "multipart":
+                    assert prepared.data is not None
+                    generation_url = self.build_url(config.api_base_url, edit_endpoint, config)
+                    multipart_headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+                    form_data = {
+                        key: (json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list, bool)) else str(value))
+                        for key, value in payload.items()
+                        if value is not None
+                    }
+                    response = await client.post(
+                        generation_url,
+                        data=form_data,
+                        files={ref_field: (prepared.filename, prepared.data, prepared.mime_type)},
+                        headers=multipart_headers,
+                    )
+                else:
+                    if edit_endpoint and edit_endpoint != "/images/edits":
+                        generation_url = self.build_url(config.api_base_url, edit_endpoint, config)
+                    elif caps.get("edit_endpoint") and config.capabilities and "edit_endpoint" in config.capabilities:
+                        generation_url = self.build_url(config.api_base_url, edit_endpoint, config)
+                    json_payload = dict(payload)
+                    if transport == "url_only":
+                        json_payload[ref_field] = prepared.url
+                    elif transport == "data_uri":
+                        json_payload[ref_field] = prepared.url or prepared.data_uri
+                    elif transport == "base64_json":
+                        json_payload[ref_field] = prepared.base64_data
+                    else:
+                        raise ValueError(f"不支持的参考图传输方式: {transport}")
+                    response = await client.post(generation_url, json=json_payload, headers=headers)
             else:
                 response = await client.post(generation_url, json=payload, headers=headers)
             response.raise_for_status()
@@ -132,7 +180,16 @@ class OpenAIAdapter(BaseAdapter):
             os.makedirs(constants.GENERATIONS_DIR, exist_ok=True)
             image_refs = self._extract_image_refs(data, config.response_format)
             if not image_refs:
-                original = f"响应格式不匹配：当前使用「{config.response_format}」解析，未提取到图片。请检查设置的响应格式选项。原始响应: {str(data)[:500]}"
+                polled = await self._poll_async_task_if_needed(data, client, headers, config)
+                if polled is not None:
+                    data = polled
+                    image_refs = self._extract_image_refs(data, config.response_format)
+                    duration_ms = int((time.perf_counter() - started_at) * 1000)
+            if not image_refs:
+                original = self.redact_secrets(
+                    f"响应格式不匹配：当前使用「{config.response_format}」解析，未提取到图片。请检查设置的响应格式选项。原始响应: {str(data)[:500]}",
+                    config,
+                )
                 diagnostic = self._build_diagnostic(
                     Category.CONTENT,
                     generation_url,
@@ -163,7 +220,7 @@ class OpenAIAdapter(BaseAdapter):
             )
         except httpx.HTTPStatusError as exc:
             duration_ms = int((time.perf_counter() - started_at) * 1000)
-            original = self.format_http_status_error(exc)
+            original = self.redact_secrets(self.format_http_status_error(exc), config)
             category = self.classify_status(exc.response.status_code)
             diagnostic = self._build_diagnostic(
                 category,
@@ -181,7 +238,7 @@ class OpenAIAdapter(BaseAdapter):
             )
         except Exception as exc:
             duration_ms = int((time.perf_counter() - started_at) * 1000)
-            original = self.format_generation_exception(exc, generation_url, payload)
+            original = self.redact_secrets(self.format_generation_exception(exc, generation_url, payload), config)
             category = self.classify_exception(exc)
             diagnostic = self._build_diagnostic(
                 category,
@@ -229,27 +286,104 @@ class OpenAIAdapter(BaseAdapter):
         items = data.get("data", [])
         if response_format == "openai":
             if isinstance(items, list):
-                return [item.get("url") or item.get("b64_json") or "" for item in items if isinstance(item, dict)]
+                return [
+                    ref
+                    for item in items
+                    if isinstance(item, dict)
+                    for ref in (item.get("url") or item.get("b64_json") or "",)
+                    if ref
+                ]
             return []
         if response_format == "minimax":
             if isinstance(items, dict) and "image_urls" in items:
-                return items["image_urls"]
+                return [ref for ref in items["image_urls"] if ref]
             return []
         if response_format == "auto":
-            return self._extract_auto(items) or self._extract_auto(data)
+            return [ref for ref in (self._extract_auto(items) or self._extract_auto(data)) if ref]
         return []
+
+    def _extract_async_task_id(self, data: dict) -> str:
+        if not isinstance(data, dict):
+            return ""
+        for key in ("task_id", "taskId"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        nested = data.get("data")
+        if isinstance(nested, dict):
+            for key in ("task_id", "taskId", "id"):
+                val = nested.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        status = str(data.get("status") or "").strip().lower()
+        if status in {"pending", "queued", "running", "processing", "submitted", "in_progress"}:
+            val = data.get("id")
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return ""
+
+    async def _poll_async_task_if_needed(
+        self,
+        initial_data: dict,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        config: PlatformConfig,
+    ) -> dict | None:
+        task_id = self._extract_async_task_id(initial_data)
+        if not task_id:
+            return None
+        extra_cfg = config.extra_config if isinstance(config.extra_config, dict) else {}
+        poll_template = str(extra_cfg.get("task_poll_endpoint") or "/tasks/{task_id}")
+        poll_path = poll_template.replace("{task_id}", task_id)
+        poll_url = self.build_url(config.api_base_url, poll_path, config)
+        poll_interval = max(0.05, float(extra_cfg.get("poll_interval", 1.5)))
+        timeout_sec = max(10.0, float(extra_cfg.get("timeout", constants.REQUEST_TIMEOUT)))
+        deadline = time.monotonic() + timeout_sec
+        poll_headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+
+        while time.monotonic() < deadline:
+            await asyncio.sleep(poll_interval)
+            response = await client.get(poll_url, headers=poll_headers)
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict):
+                continue
+            refs = self._extract_image_refs(payload, config.response_format) or self._extract_image_refs(payload, "auto")
+            if refs:
+                return payload
+            raw_nested = payload.get("data")
+            nested = raw_nested if isinstance(raw_nested, dict) else {}
+            status = str(payload.get("status") or nested.get("status") or "").strip().lower()
+            if status in {"failed", "error", "cancelled", "canceled", "rejected"}:
+                err_detail = payload.get("error") or payload.get("message") or nested.get("error") or status
+                raise ValueError(f"异步生图任务失败（{task_id}）：{err_detail}")
+            if status in {"completed", "succeeded", "success", "ready", "done"}:
+                return payload
+        raise httpx.ReadTimeout(f"等待异步生图任务 {task_id} 超时，请稍后在服务商处确认结果。")
 
     def _extract_auto(self, obj) -> list[str]:
         if not isinstance(obj, dict):
             return []
-        for key in ("image_urls", "images", "urls", "output", "url", "image_url", "data"):
+        for key in ("image_urls", "images", "urls", "output", "url", "image_url", "data", "result"):
             val = obj.get(key)
-            if isinstance(val, str):
+            if isinstance(val, str) and val:
                 return [val]
+            if isinstance(val, dict):
+                nested = self._extract_auto(val)
+                if nested:
+                    return nested
             if isinstance(val, list) and val and isinstance(val[0], str):
-                return val
+                return [v for v in val if v]
             if isinstance(val, list) and val and isinstance(val[0], dict):
-                return [item.get("url") or item.get("b64_json") or "" for item in val if isinstance(item, dict)]
+                refs = [
+                    ref
+                    for item in val
+                    if isinstance(item, dict)
+                    for ref in (item.get("url") or item.get("b64_json") or "",)
+                    if ref
+                ]
+                if refs:
+                    return refs
         return []
 
     def build_request_diagnostic(

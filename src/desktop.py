@@ -25,15 +25,29 @@ from src.config.providers import (
     adapter_id,
     make_preset,
     model_capabilities,
+    sanitize_capabilities_override,
 )
 from src.config.utils import parse_headers, safe_int
 from src.managers import image_assets
 from src.managers.batch_ops_manager import BatchOpsManager
+from src.managers.discovery_manager import discover_models
+from src.managers.generation_service import DEFAULT_MCP_MAX_PER_CALL, get_mcp_settings
 from src.managers.history_manager import HistoryManager
+from src.managers.local_batch_manager import LocalBatchManager
 from src.managers.migration_manager import ExportOptions, ImportOptions, MigrationManager
+from src.managers.node_profile_manager import export_profile, export_share_code, import_profile
 from src.managers.prompt_manager import PromptManager
 from src.managers.queue_manager import QueueManager
+from src.managers.storage_manager import StorageManager
 from src.managers.task_chain_manager import TaskChainManager
+from src.mcp.installer import (
+    detect_agents,
+    doctor_mcp,
+    install_companion_skill,
+    install_mcp_for_agents,
+    list_skill_targets,
+    uninstall_mcp_for_agents,
+)
 from src.models.task import GenerationTask
 
 
@@ -71,6 +85,11 @@ class RecordModel(QAbstractListModel):
         self.records.extend(records)
         self.endInsertRows()
 
+    def patch(self, row, **values):
+        self.records[row] = dict(self.records[row], **values)
+        index = self.index(row, 0)
+        self.dataChanged.emit(index, index, [self.ItemRole])
+
 
 def file_url(path):
     return QUrl.fromLocalFile(str(path)).toString() if path else ""
@@ -104,14 +123,23 @@ class StudioBridge(QObject):
         self.queue = QueueManager.get_instance()
         self.chains: TaskChainManager | None = None
         self.gallery = RecordModel(self)
+        self.tools = RecordModel(self)
+        self.local_batch: LocalBatchManager | None = None
+        self.storage: StorageManager | None = None
+        self._storage_task: asyncio.Task | None = None
+        self._tool_task: asyncio.Task | None = None
+        self._tool_closing = False
         self._sources: list[dict] = []
         self._models: list[dict] = []
         self._query = ""
         self._filter = ""
+        self._origin_filter = ""
         self._gallery_revision = 0
         self._preview_revision = 0
-        self._tool_revision = 0
         self._reference_revision = 0
+        self._reference_task: asyncio.Task | None = None
+        self._sync_fingerprint: dict | None = None
+        self._sync_checking = False
         self._state = {
             "ready": False,
             "loadingText": "正在打开工作台…",
@@ -133,6 +161,18 @@ class StudioBridge(QObject):
             "toolBusy": False,
             "toolLoading": False,
             "toolError": "",
+            "toolTotal": 0,
+            "toolCompleted": 0,
+            "toolFailed": 0,
+            "toolOutputCount": 0,
+            "toolSelectedIndex": -1,
+            "toolStopRequested": False,
+            "toolExporting": False,
+            "toolRestored": False,
+            "toolOptions": {"operation": "convert", "output_format": "PNG", "edge": 2048, "quality": 85},
+            "storageBusy": False,
+            "storageReport": {},
+            "storageMessage": "",
             "sourceId": "",
             "modelId": "",
             "caps": model_capabilities("openai_images", "gpt-image-2"),
@@ -162,10 +202,34 @@ class StudioBridge(QObject):
             "version": constants.APP_VERSION,
             "dataPath": str(Path(constants.DEFAULT_DB_PATH).parent),
             "imagePath": constants.GENERATIONS_DIR,
+            "discoveryBusy": False,
+            "discoveredModels": [],
+            "aiBusy": False,
+            "aiAgents": [],
+            "skillTargets": [],
+            "mcpDoctor": {},
+            "mcpSettings": {
+                "max_per_call": DEFAULT_MCP_MAX_PER_CALL,
+                "hourly_limit": 0,
+                "daily_limit": 0,
+                "include_preview": True,
+            },
+            "genStats": {
+                "total_tasks": 0,
+                "completed_tasks": 0,
+                "failed_tasks": 0,
+                "total_images": 0,
+                "today_tasks": 0,
+                "today_images": 0,
+                "by_origin": {},
+            },
         }
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self._refresh_preview_elapsed)
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(5000)
+        self._sync_timer.timeout.connect(self.refreshExternalChanges)
         self.eventsAvailable.connect(self._drain_events, Qt.ConnectionType.QueuedConnection)
         self.queue.set_event_callback(self.eventsAvailable.emit)
 
@@ -176,6 +240,10 @@ class StudioBridge(QObject):
     @Property(QObject, constant=True)
     def galleryModel(self):
         return self.gallery
+
+    @Property(QObject, constant=True)
+    def toolModel(self):
+        return self.tools
 
     def update(self, **values):
         changed = {key: value for key, value in values.items() if self._state.get(key) != value}
@@ -201,7 +269,7 @@ class StudioBridge(QObject):
                 self.update(busy=False)
             self.message.emit(str(error), True)
 
-        schedule_async(operation, on_success=done, on_error=failed)
+        return schedule_async(operation, on_success=done, on_error=failed)
 
     async def initialize(self, db: Database):
         self.db = db
@@ -238,6 +306,17 @@ class StudioBridge(QObject):
         self.selectModel(await db.get_pref("last_model"))
         await self.reload_prompts()
         await self.load_gallery()
+        self.local_batch = LocalBatchManager(db, self._batch_changed)
+        self.storage = StorageManager(db)
+        restored = await self.local_batch.restore()
+        try:
+            options = json.loads(await db.get_pref("local_tool_options", "{}"))
+            if options:
+                image_assets.validate_edit_options(**options)
+                self.update(toolOptions=options)
+        except (TypeError, ValueError):
+            pass
+        self.update(toolRestored=bool(restored))
         self.refresh_chains()
         motion = await db.get_pref("reduced_motion", "system")
         concurrent = max(1, min(4, safe_int(await db.get_pref("concurrent"), constants.DEFAULT_CONCURRENT)))
@@ -248,6 +327,9 @@ class StudioBridge(QObject):
             reducedMotion=system_reduced_motion() if motion == "system" else motion == "true",
             concurrent=concurrent,
         )
+        await self._refresh_ai_state(scan_agents=True)
+        self._sync_fingerprint = await db.get_sync_fingerprint()
+        self._sync_timer.start()
         self._drain_events()
 
     async def reload_sources(self):
@@ -290,13 +372,18 @@ class StudioBridge(QObject):
         model = next((m for m in models if m["id"] == model_id), models[0] if models else None)
         changed = (model["id"] if model else "") != self._state["modelId"]
         source = next((s for s in self._sources if s["id"] == self._state["sourceId"]), {})
-        caps = model_capabilities(source.get("interface_type", "openai_images"), model["model_id"] if model else "")
+        caps = model_capabilities(
+            source.get("interface_type", "openai_images"),
+            model["model_id"] if model else "",
+            overrides=model.get("capabilities_json") if model else None,
+            reference_image_enabled=model.get("reference_image_enabled") if model else None,
+        )
         draft = dict(self._state["draft"])
         if changed and model:
             draft.update(size=model["default_size"], quality=model["default_quality"], n=model["default_n"])
         if draft["size"] not in caps["sizes"] and not (caps["custom_size"] and valid_dimensions(draft["size"])):
             draft["size"] = caps["sizes"][0]
-        compatible = source.get("interface_type") == "custom" or (
+        compatible = source.get("interface_type") in {"custom", "openai_chat_image", "comfyui"} or (
             source.get("interface_type") == "openai_images" and model and not model["model_id"].startswith("gpt-image-")
         )
         if not str(draft["quality"]).strip() or (not compatible and draft["quality"] not in caps["qualities"]):
@@ -340,7 +427,14 @@ class StudioBridge(QObject):
             source_id=source["id"],
             model_config_id=model["id"],
             prompt=text,
-            **generation_options(source["interface_type"], model["model_id"], dict(draft, prompt=text)),
+            origin="desktop",
+            **generation_options(
+                source["interface_type"],
+                model["model_id"],
+                dict(draft, prompt=text),
+                capabilities_overrides=model.get("capabilities_json"),
+                reference_image_enabled=model.get("reference_image_enabled"),
+            ),
         )
 
     @Slot()
@@ -398,6 +492,16 @@ class StudioBridge(QObject):
         record["sourceText"] = next(
             (source["name"] for source in self._sources if source["id"] == record.get("source_id")), ""
         )
+        origin = str(record.get("origin") or "desktop")
+        record["origin"] = origin
+        if origin == "cli":
+            record["originText"] = "CLI"
+        elif origin.startswith("mcp:"):
+            record["originText"] = "MCP · " + origin.removeprefix("mcp:")
+        elif origin == "mcp":
+            record["originText"] = "MCP"
+        else:
+            record["originText"] = "桌面"
         record.pop("id", None)
         record["params"] = {
             key: value for key, value in (record.get("params") or {}).items() if not key.startswith("_")
@@ -467,6 +571,8 @@ class StudioBridge(QObject):
 
     @Slot(str)
     def useImageAsReference(self, path):
+        if self._state["storageBusy"]:
+            return
         if not self._state["caps"]["reference"]:
             self.message.emit("当前模型不支持参考图，请先选择支持参考图的模型。", True)
         elif not Path(path).is_file():
@@ -483,7 +589,7 @@ class StudioBridge(QObject):
                 self.navigate.emit("create")
                 self.message.emit("已作为参考图，可修改提示词继续创作。", False)
 
-            self.launch(retain())
+            self._reference_task = self.launch(retain())
 
     def _drain_events(self):
         events = self.queue.drain_status_events()
@@ -545,8 +651,23 @@ class StudioBridge(QObject):
             if not isinstance(decoded, dict) or any(not isinstance(value, str) for value in decoded.values()):
                 raise ValueError("请求头需为 JSON 对象，键和值都使用字符串。")
             headers = parse_headers(decoded)
+
+            def _validate_json_obj(raw_value, label):
+                if not raw_value or (isinstance(raw_value, str) and not raw_value.strip()):
+                    return "{}"
+                try:
+                    parsed = json.loads(raw_value) if isinstance(raw_value, str) else raw_value
+                except json.JSONDecodeError as err:
+                    raise ValueError(f"{label}不是有效的 JSON 对象。") from err
+                if not isinstance(parsed, dict):
+                    raise ValueError(f"{label}必须是 JSON 对象。")
+                return json.dumps(parsed, ensure_ascii=False)
+
             saved = {k: v for k, v in source.items() if k != "has_key"}
             saved["custom_headers"] = json.dumps(headers)
+            saved["upload_config_json"] = _validate_json_obj(source.get("upload_config_json"), "参考图上传配置")
+            saved["extra_config_json"] = _validate_json_obj(source.get("extra_config_json"), "节点扩展配置")
+            saved["allow_agent_call"] = 1 if source.get("allow_agent_call", 1) else 0
             if key.strip():
                 saved["api_key_encrypted"] = encryption.encrypt(key.strip())
             existing = {m["id"] for m in await self.db.get_source_models(source["id"])}
@@ -557,7 +678,16 @@ class StudioBridge(QObject):
                     model_id = item.get("model_id", "").strip()
                     if not model_id:
                         raise ValueError("模型 ID 不能为空；不需要的行请先移除。")
-                    caps = model_capabilities(source["interface_type"], model_id)
+                    overrides = sanitize_capabilities_override(item.get("capabilities_json"))
+                    if "reference_image_enabled" in item and item["reference_image_enabled"] is not None:
+                        overrides["reference"] = bool(item["reference_image_enabled"])
+                    if item.get("reference_transport"):
+                        overrides["reference_transport"] = str(item["reference_transport"])
+                    caps = model_capabilities(
+                        source["interface_type"],
+                        model_id,
+                        overrides=overrides,
+                    )
                     model = dict(
                         item,
                         id=item.get("id") or "mdl_" + uuid4().hex,
@@ -569,7 +699,8 @@ class StudioBridge(QObject):
                         default_quality=item.get("default_quality") or caps["qualities"][0],
                         default_n=item.get("default_n", 1),
                         is_active=item.get("is_active", 1),
-                        reference_image_enabled=caps["reference"],
+                        reference_image_enabled=bool(caps["reference"]),
+                        capabilities_json=json.dumps(sanitize_capabilities_override(overrides), ensure_ascii=False),
                     )
                     await self.db.save_source_model(model)
                     keep.add(model["id"])
@@ -658,14 +789,18 @@ class StudioBridge(QObject):
         self.update(galleryLoading=True)
         try:
             rows, total = await self.db.search_history(
-                self._query, self._filter, 60, len(self.gallery.records) if append else 0
+                self._query,
+                self._filter,
+                60,
+                len(self.gallery.records) if append else 0,
+                origin=self._origin_filter,
             )
             if revision != self._gallery_revision:
                 return
             rows = [self._present_record(row) for row in rows]
             self.gallery.append(rows) if append else self.gallery.replace(rows)
             self.update(galleryTotal=total, galleryHasMore=len(self.gallery.records) < total)
-            if not append and not self._query and not self._filter:
+            if not append and not self._query and not self._filter and not self._origin_filter:
                 self.update(latest=next((row for row in rows if row.get("image_path")), {}))
                 if not self._state["selectedTaskId"] and self._state["latest"]:
                     self.update(selectedTaskId=self._state["latest"]["task_id"])
@@ -677,6 +812,11 @@ class StudioBridge(QObject):
     @Slot(str, str)
     def searchGallery(self, query, status):
         self._query, self._filter = query, status
+        self.launch(self.load_gallery())
+
+    @Slot(str, str, str)
+    def searchGalleryWithOrigin(self, query, status, origin):
+        self._query, self._filter, self._origin_filter = query, status, origin
         self.launch(self.load_gallery())
 
     @Slot()
@@ -813,10 +953,13 @@ class StudioBridge(QObject):
                 model = next(model for model in self._models if model["id"] == task["model_config_id"])
                 params = task.get("params") or {}
                 try:
-                    if (
-                        task.get("reference_image_path")
-                        and not model_capabilities(source["interface_type"], model["model_id"])["reference"]
-                    ):
+                    effective_caps = model_capabilities(
+                        source["interface_type"],
+                        model["model_id"],
+                        overrides=model.get("capabilities_json"),
+                        reference_image_enabled=model.get("reference_image_enabled"),
+                    )
+                    if task.get("reference_image_path") and not effective_caps["reference"]:
                         raise ValueError("当前模型不支持流程中的参考图，请更换模型或重新保存设置。")
                     options = generation_options(
                         source["interface_type"],
@@ -828,6 +971,7 @@ class StudioBridge(QObject):
                             reference=task.get("reference_image_path") or "",
                             transparent=params.get("background") == "transparent" or params.get("transparent", False),
                         ),
+                        capabilities=effective_caps,
                     )
                     managed = {"size", "quality", "n", "seed", "output_format", "background", "transparent"}
                     options["params"] = {
@@ -909,6 +1053,63 @@ class StudioBridge(QObject):
     def openPath(self, path):
         QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
+    def _storage_live_paths(self):
+        return [self._state["draft"], self._state["preview"], self.queue.get_task_snapshots(100000),
+                self.local_batch.items if self.local_batch else []]
+
+    @Slot()
+    def scanStorage(self):
+        self._storage_action("scan")
+
+    @Slot("QVariantList")
+    def quarantineStorage(self, paths):
+        self._storage_action("quarantine", list(paths))
+
+    @Slot()
+    def restoreStorage(self):
+        self._storage_action("restore")
+
+    @Slot()
+    def emptyStorageTrash(self):
+        self._storage_action("empty")
+
+    def _storage_action(self, action, paths=None):
+        if not self.storage or self._state["storageBusy"] or self._tool_closing:
+            return
+        queue_info = self.queue.get_queue_info()
+        if self._state["busy"] or (action != "scan" and (
+            self._tool_unavailable() or queue_info["waiting"] or queue_info["generating"]
+            or (self._reference_task is not None and not self._reference_task.done())
+            or any(chain["status"] in {"running", "paused"} for chain in self._state["chains"])
+        )):
+            self.update(storageMessage="请先完成图片处理、生成任务和流程，再清理存储。")
+            return
+        self.update(storageBusy=True, storageMessage="正在扫描…" if action == "scan" else "正在处理存储…")
+
+        async def run():
+            assert self.storage
+            try:
+                if action == "quarantine":
+                    result = await self.storage.quarantine(paths or [], self._storage_live_paths())
+                    text = f"已将 {result['count']} 个文件移入回收区，可撤销；清空回收区后释放磁盘空间。"
+                elif action == "restore":
+                    result = await self.storage.restore_latest()
+                    text = f"已恢复 {result['count']} 个文件。"
+                elif action == "empty":
+                    result = await self.storage.empty_trash(self._storage_live_paths())
+                    text = f"已彻底清理 {result['count']} 个文件。"
+                else:
+                    result, text = {"errors": []}, "扫描完成。最近 24 小时的文件及所有已引用文件会保留。"
+                report = await self.storage.scan(self._storage_live_paths())
+                errors = result["errors"]
+                self.update(storageReport=report, storageMessage=text + (" " + "；".join(errors[:3]) if errors else ""))
+            except Exception as error:
+                self.update(storageMessage="存储操作未完成：" + str(error))
+            finally:
+                self.update(storageBusy=False)
+
+        self._storage_task = self.launch(run())
+
     @Slot(str)
     def openLink(self, url):
         if QUrl(url).scheme() in ("https", "http"):
@@ -957,9 +1158,11 @@ class StudioBridge(QObject):
 
     @Slot()
     def chooseToolImage(self):
-        path, _ = QFileDialog.getOpenFileName(None, "选择要处理的图片", "", "图片 (*.png *.jpg *.jpeg *.webp)")
-        if path:
-            self.loadToolImage(path)
+        if self._state["toolBusy"] or self._state["toolLoading"] or self._state["toolExporting"] or self._tool_closing:
+            return
+        paths, _ = QFileDialog.getOpenFileNames(None, "选择要处理的图片（可多选）", "", "图片 (*.png *.jpg *.jpeg *.webp)")
+        if paths:
+            self.loadToolImages(paths)
 
     @Slot(str)
     def editImage(self, path):
@@ -968,63 +1171,460 @@ class StudioBridge(QObject):
 
     @Slot(str)
     def loadToolImage(self, path):
-        if self._state["toolBusy"]:
+        self._load_tool_images([path], replace=True)
+
+    @Slot("QVariantList")
+    def loadToolImages(self, paths):
+        if not self._state["toolLoading"]:
+            self._load_tool_images(paths, replace=False)
+
+    def _load_tool_images(self, paths, *, replace):
+        if self._tool_unavailable() or not self.local_batch:
             return
-        url = QUrl(path)
-        path = url.toLocalFile() if url.isLocalFile() else path
-        self._tool_revision += 1
-        revision = self._tool_revision
-        self.update(toolLoading=True, toolError="", toolResult={})
+        normalized = []
+        for raw in paths:
+            url = QUrl(str(raw))
+            normalized.append(url.toLocalFile() if url.isLocalFile() else str(raw))
+        added = self.local_batch.add(normalized, replace=replace)
+        if not added:
+            return
+        self.local_batch.stop_requested = False
+        self.update(toolLoading=True, toolStopRequested=False, toolRestored=False if replace else self._state["toolRestored"])
+        if replace or self._state["toolSelectedIndex"] < 0:
+            self.selectToolImage(0)
 
         async def read():
+            assert self.local_batch
             try:
-                info = await asyncio.to_thread(image_assets.inspect_image, path)
-                if revision == self._tool_revision:
-                    self.update(toolInput=dict(info, imageUrl=file_url(info["path"])))
-            except (ValueError, OSError) as error:
-                if revision == self._tool_revision:
-                    self.update(toolInput={}, toolError="图片无法打开：" + str(error))
+                await self.local_batch.inspect(added)
             finally:
-                if revision == self._tool_revision:
-                    self.update(toolLoading=False)
+                self.update(toolLoading=False)
 
-        self.launch(read())
+        self._tool_task = self.launch(read())
+
+    def _tool_unavailable(self):
+        return (self._state["toolBusy"] or self._state["toolLoading"] or self._state["toolExporting"]
+                or self._state.get("storageBusy", False) or self._tool_closing)
+
+    @staticmethod
+    def _tool_values(values):
+        return {key: dict(value, imageUrl=file_url(value["path"])) if key in {"input", "result"} and value else value
+                for key, value in values.items()}
+
+    def _batch_changed(self, kind, row, values):
+        if kind == "patch":
+            self._set_tool_item(row, **self._tool_values(values))
+            return
+        items = self.local_batch.items if self.local_batch else []
+        self.tools.replace([self._tool_values(item) for item in items])
+        self.update(toolTotal=len(items), toolCompleted=sum(item["status"] == "completed" for item in items),
+                    toolFailed=sum(item["status"] == "failed" for item in items),
+                    toolOutputCount=sum(bool(item["result"]) for item in items))
+        self.selectToolImage(min(max(0, self._state["toolSelectedIndex"]), len(items) - 1))
+
+    def _set_tool_item(self, row, **values):
+        previous = self.tools.records[row]["status"]
+        had_result = bool(self.tools.records[row]["result"])
+        status = values.get("status", previous)
+        self.tools.patch(row, **values)
+        self.update(
+            toolCompleted=self._state["toolCompleted"] + int(status == "completed") - int(previous == "completed"),
+            toolFailed=self._state["toolFailed"] + int(status == "failed") - int(previous == "failed"),
+            toolOutputCount=self._state["toolOutputCount"] + int(bool(self.tools.records[row]["result"])) - int(had_result),
+        )
+        if row == self._state["toolSelectedIndex"]:
+            self.selectToolImage(row)
+
+    @Slot(int)
+    def selectToolImage(self, row):
+        item = self.tools.records[row] if 0 <= row < len(self.tools.records) else {}
+        self.update(toolSelectedIndex=row if item else -1, toolInput=item.get("input", {}),
+                    toolResult=item.get("result", {}), toolError=item.get("error", ""))
+
+    @Slot(int)
+    def removeToolImage(self, row):
+        if self._tool_unavailable() or not self.local_batch:
+            return
+        if 0 <= row < len(self.tools.records):
+            selected = self._state["toolSelectedIndex"]
+            self.local_batch.remove(row)
+            self.selectToolImage(min(selected - int(row < selected), len(self.tools.records) - 1))
+            self._persist_tool_list()
+
+    @Slot()
+    def clearToolImages(self):
+        if self._tool_unavailable() or not self.local_batch:
+            return
+        self.local_batch.clear()
+        self.update(toolStopRequested=False, toolRestored=False)
+        self.selectToolImage(-1)
+        self._persist_tool_list()
+
+    def _persist_tool_list(self):
+        async def save():
+            assert self.local_batch
+            await self.local_batch.persist_all()
+
+        self._tool_task = self.launch(save())
+
+    @Slot()
+    def stopImageTools(self):
+        if self._state["toolBusy"]:
+            self.update(toolStopRequested=True)
+        if self.local_batch:
+            self.local_batch.stop_requested = True
+
+    @Slot()
+    def exportImageTools(self):
+        if self._state["toolBusy"] or self._state["toolLoading"] or self._state["toolExporting"] or self._tool_closing:
+            return
+        images = [(item["result"]["path"], item["name"]) for item in self.tools.records if item["result"]]
+        if not images:
+            return
+        folder = QFileDialog.getExistingDirectory(None, "导出本批处理结果")
+        if not folder:
+            return
+        self.update(toolExporting=True)
+
+        async def export():
+            try:
+                count, errors = await asyncio.to_thread(image_assets.export_processed_images, images, folder)
+                self.message.emit(f"已导出 {count} 张图片。" + (f"失败 {len(errors)} 张：" + errors[0] if errors else ""), bool(errors))
+            except OSError as error:
+                self.message.emit("导出失败：" + str(error), True)
+            finally:
+                self.update(toolExporting=False)
+
+        self._tool_task = self.launch(export())
 
     @Slot(str, str, int, int)
     def runImageTool(self, operation, output_format, edge, quality):
-        if self._state["toolBusy"] or self._state["toolLoading"]:
+        self.runImageEdit({"operation": operation, "output_format": output_format, "edge": edge, "quality": quality})
+
+    @Slot("QVariantMap")
+    def runImageEdit(self, options):
+        pending = [row for row, item in enumerate(self.tools.records) if item["status"] in {"waiting", "cancelled"}]
+        self._run_image_tools(pending or list(range(len(self.tools.records))), dict(options))
+
+    @Slot()
+    def resumeImageTools(self):
+        rows = [row for row, item in enumerate(self.tools.records) if item["status"] in {"waiting", "cancelled", "loading"}]
+        self._run_image_tools(rows, self._state["toolOptions"], resume=True)
+
+    @Slot()
+    def retryCurrentImageTools(self):
+        rows = [row for row, item in enumerate(self.tools.records) if item["status"] == "failed"]
+        self._run_image_tools(rows, self._state["toolOptions"], retry=True)
+
+    @Slot()
+    @Slot(str, str, int, int)
+    def retryImageTools(self, operation="convert", output_format="PNG", edge=2048, quality=85):
+        rows = [row for row, item in enumerate(self.tools.records) if item["status"] == "failed"]
+        self._run_image_tools(rows,
+                              {"operation": operation, "output_format": output_format, "edge": edge, "quality": quality},
+                              retry=True)
+
+    def _run_image_tools(self, rows, options=None, *, retry=False, resume=False):
+        if self._tool_unavailable() or not self.local_batch or not rows:
             return
-        source = self._state["toolInput"]
-        if not source:
-            self.message.emit("先选择一张图片。", True)
+        try:
+            work = self.local_batch.prepare(rows, options or {}, retry=retry, resume=resume)
+        except (TypeError, ValueError) as error:
+            self.update(toolError=str(error))
             return
-        self.update(toolBusy=True, toolError="", toolResult={})
+        self.update(toolBusy=True, toolStopRequested=False, toolError="", toolRestored=False, toolOptions=work[0][1])
 
         async def run():
+            assert self.db and self.local_batch
             try:
-                result = await asyncio.to_thread(
-                    image_assets.process_image, source["path"], operation, output_format, edge, quality
-                )
-                self.update(toolResult=dict(result, imageUrl=file_url(result["path"]), recordSaved=False))
-                assert self.db
-                await HistoryManager(self.db).save_local_edit(
-                    source, result,
-                    {"operation": operation, "output_format": output_format, "edge": edge, "quality": quality},
-                )
-                self.update(toolResult=dict(self._state["toolResult"], recordSaved=True))
-                await self.load_gallery()
-            except Exception as error:
-                self.update(toolError=str(error))
+                await self.db.set_pref("local_tool_options", json.dumps(work[0][1]))
+                saved = await self.local_batch.execute(work)
+                if saved:
+                    try:
+                        await self.load_gallery()
+                    except Exception as error:
+                        self.update(toolError="文件已保存，作品库刷新失败：" + str(error))
             finally:
                 self.update(toolBusy=False)
 
+        self._tool_task = self.launch(run())
+
+    @Slot()
+    def refreshExternalChanges(self):
+        """Detect writes from external CLI/MCP processes and silently refresh desktop state."""
+        if not self.db or self.db._conn is None or self._sync_checking or self._tool_closing:
+            if not self.db or self.db._conn is None:
+                self._sync_timer.stop()
+            return
+        self._sync_checking = True
+
+        async def check():
+            assert self.db
+            try:
+                fp = await self.db.get_sync_fingerprint()
+                prev = self._sync_fingerprint
+                self._sync_fingerprint = fp
+                if prev is None or fp == prev:
+                    return
+                if (
+                    fp["history_max_id"] != prev["history_max_id"]
+                    or fp["history_count"] != prev["history_count"]
+                    or fp["history_latest_completed"] != prev["history_latest_completed"]
+                ):
+                    await self.load_gallery()
+                    await self._refresh_ai_state(scan_agents=False)
+                if (
+                    fp["source_sig"] != prev["source_sig"]
+                    or fp["model_count"] != prev["model_count"]
+                    or fp.get("model_sig") != prev.get("model_sig")
+                ):
+                    await self.reload_sources()
+            finally:
+                self._sync_checking = False
+
+        self.launch(check())
+
+    async def _refresh_ai_state(self, *, scan_agents: bool = True):
+        if not self.db:
+            return
+        stats = await self.db.get_generation_stats()
+        mcp_settings = await get_mcp_settings(self.db)
+        updates = {"genStats": stats, "mcpSettings": mcp_settings}
+        if scan_agents:
+            agents = await asyncio.to_thread(detect_agents)
+            agents.sort(key=lambda a: (0 if a["detected"] else 1, 0 if a["mcp_installed"] else 1, a["name"]))
+            skills = await asyncio.to_thread(list_skill_targets)
+            updates["aiAgents"] = agents
+            updates["skillTargets"] = skills
+        self.update(**updates)
+
+    @Slot()
+    def refreshAiIntegration(self):
+        agents = detect_agents()
+        agents.sort(key=lambda a: (0 if a["detected"] else 1, 0 if a["mcp_installed"] else 1, a["name"]))
+        skills = list_skill_targets()
+        self.update(aiAgents=agents, skillTargets=skills)
+        if self.db:
+            self.launch(self._refresh_ai_state(scan_agents=False))
+
+    @Slot("QVariantMap", str)
+    def discoverSourceModels(self, source_draft, temp_key=""):
+        if self._state["discoveryBusy"]:
+            return
+        draft = dict(source_draft or {})
+        self.update(discoveryBusy=True, discoveredModels=[])
+
+        async def run():
+            assert self.db
+            try:
+                source_id = str(draft.get("id") or "")
+                saved = await self.db.get_source(source_id) if source_id else None
+                merged_source = {
+                    **(saved or {}),
+                    "id": source_id,
+                    "name": draft.get("name") or (saved["name"] if saved else ""),
+                    "interface_type": draft.get("interface_type") or (saved["interface_type"] if saved else "openai_images"),
+                    "auth_preset": draft.get("auth_preset") or (saved["auth_preset"] if saved else "openai"),
+                    "api_base_url": str(draft.get("api_base_url") or "").strip() or (saved["api_base_url"] if saved else ""),
+                    "proxy": draft.get("proxy") if "proxy" in draft else (saved.get("proxy") if saved else None),
+                    "custom_headers": draft.get("custom_headers")
+                    if "custom_headers" in draft
+                    else (saved.get("custom_headers") if saved else "{}"),
+                }
+                api_key = temp_key.strip() or (
+                    encryption.decrypt(saved["api_key_encrypted"])
+                    if saved and saved.get("api_key_encrypted")
+                    else ""
+                )
+                existing_ids = {m["model_id"] for m in await self.db.get_source_models(source_id)} if source_id else set()
+                discovered = await discover_models(merged_source, api_key=api_key, existing_model_ids=existing_ids)
+                self.update(discoveredModels=[m.to_dict() for m in discovered])
+                image_count = sum(1 for m in discovered if m.is_image_candidate)
+                self.message.emit(f"发现 {len(discovered)} 个模型，其中 {image_count} 个候选图像模型。", False)
+            finally:
+                self.update(discoveryBusy=False)
+
         self.launch(run())
 
+    @Slot(str, str)
+    def importNodeProfileText(self, raw_text, conflict_mode="rename"):
+        async def run():
+            assert self.db
+            result = await import_profile(self.db, raw_text, conflict_mode=conflict_mode)
+            await self.reload_sources()
+            self._sync_fingerprint = await self.db.get_sync_fingerprint()
+            return result
+
+        def done(r):
+            extra = f"；待填密钥：{', '.join(r['nodes_needing_key'])}" if r.get("nodes_needing_key") else ""
+            self.message.emit(
+                f"节点导入完成：新增 {r['imported_nodes']}、更新 {r['updated_nodes']}、模型 {r['imported_models']} 个{extra}",
+                False,
+            )
+
+        self.launch(run(), done, busy=True)
+
+    @Slot(str)
+    def importNodeProfileFile(self, conflict_mode="rename"):
+        path, _ = QFileDialog.getOpenFileName(None, "导入节点配置文件", "", "Node Profile (*.json);;所有文件 (*)")
+        if path:
+            self.importNodeProfileText(path, conflict_mode)
+
+    @Slot(str)
+    def exportNodeProfileFile(self, source_id=""):
+        path, _ = QFileDialog.getSaveFileName(None, "导出节点配置文件", "whai-nodes.json", "Node Profile (*.json)")
+        if not path:
+            return
+
+        async def run():
+            assert self.db
+            ids = [source_id] if source_id else None
+            profile = await export_profile(self.db, source_ids=ids)
+            await asyncio.to_thread(Path(path).write_text, json.dumps(profile, ensure_ascii=False, indent=2), "utf-8")
+
+        self.launch(run(), lambda _: self.message.emit("已导出脱敏节点配置（不包含密钥）。", False), busy=True)
+
+    @Slot(str)
+    def copyNodeShareCode(self, source_id=""):
+        async def run():
+            assert self.db
+            ids = [source_id] if source_id else None
+            return await export_share_code(self.db, source_ids=ids)
+
+        def done(code):
+            QGuiApplication.clipboard().setText(code)
+            self.message.emit("已复制单行分享码（已自动剥离 API Key）。", False)
+
+        self.launch(run(), done, busy=True)
+
+    @Slot(str, bool)
+    def installAgentMcp(self, agent_id, include_skill=True):
+        if self._state["aiBusy"]:
+            return
+        self.update(aiBusy=True)
+
+        async def run():
+            try:
+                res = await asyncio.to_thread(install_mcp_for_agents, targets=[agent_id], include_skill=include_skill)
+                await self._refresh_ai_state(scan_agents=True)
+                return res
+            finally:
+                self.update(aiBusy=False)
+
+        def done(res):
+            item = res["results"][0] if res.get("results") else {}
+            ok = bool(item.get("success"))
+            self.message.emit(f"{item.get('name', agent_id)}：{item.get('message', '完成')}", not ok)
+
+        self.launch(run(), done)
+
+    @Slot(bool)
+    def installAllDetectedAgents(self, include_skill=True):
+        if self._state["aiBusy"]:
+            return
+        self.update(aiBusy=True)
+
+        async def run():
+            try:
+                res = await asyncio.to_thread(install_mcp_for_agents, include_skill=include_skill, all_detected=True)
+                await self._refresh_ai_state(scan_agents=True)
+                return res
+            finally:
+                self.update(aiBusy=False)
+
+        def done(res):
+            ok_count = sum(1 for item in res.get("results", []) if item.get("success"))
+            total = len(res.get("results", []))
+            self.message.emit(f"已完成一键接入：{ok_count}/{total} 个已检测 Agent 接入成功。", ok_count == 0)
+
+        self.launch(run(), done)
+
+    @Slot(str)
+    def uninstallAgentMcp(self, agent_id):
+        if self._state["aiBusy"]:
+            return
+        self.update(aiBusy=True)
+
+        async def run():
+            try:
+                res = await asyncio.to_thread(uninstall_mcp_for_agents, targets=[agent_id])
+                await self._refresh_ai_state(scan_agents=True)
+                return res
+            finally:
+                self.update(aiBusy=False)
+
+        def done(res):
+            item = res["results"][0] if res.get("results") else {}
+            self.message.emit(f"{item.get('name', agent_id)}：{item.get('message', '已移除')}", not item.get("success"))
+
+        self.launch(run(), done)
+
+    @Slot()
+    def installCompanionSkills(self):
+        if self._state["aiBusy"]:
+            return
+        self.update(aiBusy=True)
+
+        async def run():
+            try:
+                res = await asyncio.to_thread(install_companion_skill, all_detected=True)
+                await self._refresh_ai_state(scan_agents=True)
+                return res
+            finally:
+                self.update(aiBusy=False)
+
+        def done(res):
+            ok_count = sum(1 for item in res.get("results", []) if item.get("success"))
+            self.message.emit(f"配套主动触发 Skill 已安装到 {ok_count} 个目录。", ok_count == 0)
+
+        self.launch(run(), done)
+
+    @Slot()
+    def runMcpDoctor(self):
+        if self._state["aiBusy"]:
+            return
+        self.update(aiBusy=True)
+
+        async def run():
+            try:
+                report = await doctor_mcp()
+                self.update(mcpDoctor=report)
+                return report
+            finally:
+                self.update(aiBusy=False)
+
+        def done(report):
+            if report.get("ok"):
+                self.message.emit(f"MCP 自检通过（协议 {report.get('protocol_version')}，{len(report.get('tools', []))} 个工具就绪）。", False)
+            else:
+                self.message.emit("MCP 自检失败：" + str(report.get("error", "")), True)
+
+        self.launch(run(), done)
+
+    @Slot(int, int, int, bool)
+    def saveMcpSettings(self, max_per_call, hourly_limit, daily_limit, include_preview):
+        async def run():
+            assert self.db
+            await self.db.set_pref("mcp_max_per_call", str(max(1, int(max_per_call))))
+            await self.db.set_pref("mcp_hourly_limit", str(max(0, int(hourly_limit))))
+            await self.db.set_pref("mcp_daily_limit", str(max(0, int(daily_limit))))
+            await self.db.set_pref("mcp_include_preview", "true" if include_preview else "false")
+            await self._refresh_ai_state(scan_agents=False)
+
+        self.launch(run(), lambda _: self.message.emit("AI / MCP 策略已保存。", False))
+
     async def shutdown(self):
+        self._tool_closing = True
         self._timer.stop()
+        self._sync_timer.stop()
         self.queue.set_event_callback(None)
+        self.stopImageTools()
+        if self._storage_task and not self._storage_task.done():
+            await self._storage_task
+        if self.chains:
+            await self.chains.shutdown()
+        if self._tool_task and not self._tool_task.done():
+            await self._tool_task
         if self.db:
             await self.db.set_pref("last_source", self._state["sourceId"])
             await self.db.set_pref("last_model", self._state["modelId"])
-        if self.chains:
-            await self.chains.shutdown()

@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from src.managers.image_assets import ImageInfo
 
 LOCAL_EDIT_PLATFORM = "local_image"
-LOCAL_EDIT_LABELS = {"convert": "格式转换", "resize": "尺寸调整", "compress": "图片压缩"}
+LOCAL_EDIT_LABELS = {"convert": "格式转换", "resize": "尺寸调整", "compress": "图片压缩", "crop": "图片裁切", "rotate": "图片旋转"}
 
 
 class HistoryManager:
@@ -48,13 +48,15 @@ class HistoryManager:
     def is_local_edit(record: dict) -> bool:
         return record.get("platform_id") in {LOCAL_EDIT_PLATFORM, "本地图片工具"}
 
-    async def save_local_edit(self, source: ImageInfo, result: ImageInfo, options: dict):
+    async def save_local_edit(self, source: ImageInfo, result: ImageInfo, options: dict, task_id: str | None = None):
         if not self._db:
             raise RuntimeError("作品库尚未初始化。")
+        if task_id and await self.get_record(task_id):
+            return
         now = datetime.now().isoformat()
         await self.save_record(
             {
-                "task_id": uuid4().hex,
+                "task_id": task_id or uuid4().hex,
                 "platform_id": LOCAL_EDIT_PLATFORM,
                 "prompt": LOCAL_EDIT_LABELS[options["operation"]] + " · " + source["name"],
                 "params": dict(options),

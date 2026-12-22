@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass
@@ -18,6 +19,10 @@ class PlatformConfig:
     response_format: str = "openai"
     proxy: str | None = None
     is_active: bool = True
+    capabilities: dict[str, Any] = field(default_factory=dict)
+    upload_config: dict[str, Any] = field(default_factory=dict)
+    extra_config: dict[str, Any] = field(default_factory=dict)
+    allow_agent_call: bool = True
 
     def to_dict(self) -> dict:
         return {
@@ -36,6 +41,10 @@ class PlatformConfig:
             "response_format": self.response_format,
             "proxy": self.proxy,
             "is_active": self.is_active,
+            "capabilities": self.capabilities,
+            "upload_config": self.upload_config,
+            "extra_config": self.extra_config,
+            "allow_agent_call": self.allow_agent_call,
         }
 
     @classmethod
@@ -56,4 +65,8 @@ class PlatformConfig:
             response_format=data.get("response_format", "openai"),
             proxy=data.get("proxy"),
             is_active=data.get("is_active", True),
+            capabilities=dict(data.get("capabilities") or {}),
+            upload_config=dict(data.get("upload_config") or {}),
+            extra_config=dict(data.get("extra_config") or {}),
+            allow_agent_call=bool(data.get("allow_agent_call", True)),
         )

@@ -149,7 +149,6 @@ class Database:
             await self.connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_history_task_id ON generation_history(task_id)"
             )
-            await self.migrate_legacy_openai_config()
 
         if current_version < 2:
             await self._migrate_to_v2()
@@ -157,7 +156,22 @@ class Database:
         if current_version < 3:
             await self._migrate_to_v3()
 
-        target_version = 3
+        if current_version < 4:
+            await self.connection.execute("""
+                CREATE TABLE IF NOT EXISTS local_tool_items (
+                    id TEXT PRIMARY KEY,
+                    position INTEGER NOT NULL,
+                    payload TEXT NOT NULL
+                )
+            """)
+
+        if current_version < 5:
+            await self._migrate_to_v5()
+
+        if current_version < 1:
+            await self.migrate_legacy_openai_config()
+
+        target_version = 5
         if current_version < target_version:
             await self.connection.execute(f"PRAGMA user_version = {target_version}")
             await self.connection.commit()
@@ -222,7 +236,8 @@ class Database:
         sql = """
             SELECT id, name, interface_type, auth_preset, api_base_url,
                    api_key_encrypted, custom_headers, proxy, is_active,
-                   response_format
+                   response_format, upload_config_json, extra_config_json,
+                   allow_agent_call
             FROM sources
         """
         if active_only:
@@ -236,31 +251,55 @@ class Database:
             """
             SELECT id, name, interface_type, auth_preset, api_base_url,
                    api_key_encrypted, custom_headers, proxy, is_active,
-                   response_format
+                   response_format, upload_config_json, extra_config_json,
+                   allow_agent_call
             FROM sources WHERE id = ?
             """,
             (source_id,),
         )
         return self._row_to_source(row) if row else None
 
+    @staticmethod
+    def _serialize_json_field(value: Any, default: str = "{}") -> str:
+        if value is None or value == "":
+            return default
+        if isinstance(value, str):
+            return value
+        return json.dumps(value, ensure_ascii=False)
+
     async def save_source(self, source: dict):
         source_id = source.get("id") or f"src_{uuid4().hex}"
+        existing = await self.get_source(source_id)
         api_key_encrypted = source.get("api_key_encrypted")
-        if api_key_encrypted is None:
-            existing = await self.get_source(source_id)
-            if existing:
-                api_key_encrypted = existing.get("api_key_encrypted")
+        if api_key_encrypted is None and existing:
+            api_key_encrypted = existing.get("api_key_encrypted")
+        upload_config_raw = source.get("upload_config_json")
+        if upload_config_raw is None and "upload_config" in source:
+            upload_config_raw = source["upload_config"]
+        if upload_config_raw is None and existing:
+            upload_config_raw = existing.get("upload_config_json")
+        extra_config_raw = source.get("extra_config_json")
+        if extra_config_raw is None and "extra_config" in source:
+            extra_config_raw = source["extra_config"]
+        if extra_config_raw is None and existing:
+            extra_config_raw = existing.get("extra_config_json")
+        allow_agent_call = source.get("allow_agent_call")
+        if allow_agent_call is None:
+            allow_agent_call = existing.get("allow_agent_call", 1) if existing else 1
         await self.execute(
             """
             INSERT INTO sources
             (id, name, interface_type, auth_preset, api_base_url, api_key_encrypted,
-             custom_headers, proxy, is_active, response_format)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             custom_headers, proxy, is_active, response_format,
+             upload_config_json, extra_config_json, allow_agent_call)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name, interface_type=excluded.interface_type,
                 auth_preset=excluded.auth_preset, api_base_url=excluded.api_base_url,
                 api_key_encrypted=excluded.api_key_encrypted, custom_headers=excluded.custom_headers,
-                proxy=excluded.proxy, is_active=excluded.is_active, response_format=excluded.response_format
+                proxy=excluded.proxy, is_active=excluded.is_active, response_format=excluded.response_format,
+                upload_config_json=excluded.upload_config_json, extra_config_json=excluded.extra_config_json,
+                allow_agent_call=excluded.allow_agent_call
             """,
             (
                 source_id,
@@ -269,10 +308,15 @@ class Database:
                 source.get("auth_preset", "openai"),
                 source.get("api_base_url", ""),
                 api_key_encrypted,
-                source.get("custom_headers"),
+                self._serialize_json_field(source.get("custom_headers"), "{}")
+                if source.get("custom_headers") is not None
+                else None,
                 source.get("proxy"),
                 source.get("is_active", 1),
                 source.get("response_format", "openai"),
+                self._serialize_json_field(upload_config_raw, "{}"),
+                self._serialize_json_field(extra_config_raw, "{}"),
+                int(bool(allow_agent_call)),
             ),
         )
         return source_id
@@ -285,7 +329,7 @@ class Database:
         sql = """
             SELECT id, source_id, display_name, model_id, default_size,
                    default_quality, default_n, sort_order, is_active,
-                   reference_image_enabled
+                   reference_image_enabled, capabilities_json
             FROM source_models
         """
         clauses = []
@@ -306,7 +350,7 @@ class Database:
             """
             SELECT id, source_id, display_name, model_id, default_size,
                    default_quality, default_n, sort_order, is_active,
-                   reference_image_enabled
+                   reference_image_enabled, capabilities_json
             FROM source_models WHERE id = ?
             """,
             (model_id,),
@@ -315,12 +359,42 @@ class Database:
 
     async def save_source_model(self, model: dict):
         model_config_id = model.get("id") or f"mdl_{uuid4().hex}"
+        existing = await self.get_source_model(model_config_id)
+        caps_raw = model.get("capabilities_json")
+        if caps_raw is None and "capabilities" in model:
+            caps_raw = model["capabilities"]
+        if caps_raw is None and existing:
+            caps_raw = existing.get("capabilities_json")
+        caps_json = self._serialize_json_field(caps_raw, "{}")
+        ref_enabled = model.get("reference_image_enabled")
+        if ref_enabled is None:
+            try:
+                parsed_caps = json.loads(caps_json)
+                if isinstance(parsed_caps, dict) and "reference" in parsed_caps:
+                    ref_enabled = bool(parsed_caps["reference"])
+                elif existing is not None:
+                    ref_enabled = bool(existing.get("reference_image_enabled", False))
+                else:
+                    ref_enabled = False
+            except json.JSONDecodeError:
+                ref_enabled = bool(existing.get("reference_image_enabled", False)) if existing else False
         await self.execute(
             """
-            INSERT OR REPLACE INTO source_models
+            INSERT INTO source_models
             (id, source_id, display_name, model_id, default_size, default_quality,
-             default_n, sort_order, is_active, reference_image_enabled)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             default_n, sort_order, is_active, reference_image_enabled, capabilities_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                source_id=excluded.source_id,
+                display_name=excluded.display_name,
+                model_id=excluded.model_id,
+                default_size=excluded.default_size,
+                default_quality=excluded.default_quality,
+                default_n=excluded.default_n,
+                sort_order=excluded.sort_order,
+                is_active=excluded.is_active,
+                reference_image_enabled=excluded.reference_image_enabled,
+                capabilities_json=excluded.capabilities_json
             """,
             (
                 model_config_id,
@@ -332,7 +406,8 @@ class Database:
                 self._safe_int(model.get("default_n", 1), 1),
                 self._safe_int(model.get("sort_order", 0), 0),
                 model.get("is_active", 1),
-                int(model.get("reference_image_enabled", False)),
+                int(bool(ref_enabled)),
+                caps_json,
             ),
         )
         return model_config_id
@@ -375,6 +450,17 @@ class Database:
         await self._ensure_column("prompt_templates", "source_id", "TEXT")
         await self._ensure_column("prompt_templates", "model_config_id", "TEXT")
 
+    async def _migrate_to_v5(self):
+        """Add node capabilities, upload config, extra config, agent access flag, and history origin."""
+        await self._ensure_column("sources", "upload_config_json", "TEXT")
+        await self._ensure_column("sources", "extra_config_json", "TEXT")
+        await self._ensure_column("sources", "allow_agent_call", "INTEGER DEFAULT 1")
+        await self._ensure_column("source_models", "capabilities_json", "TEXT")
+        await self._ensure_column("generation_history", "origin", "TEXT DEFAULT 'desktop'")
+        await self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_history_origin ON generation_history(origin)"
+        )
+
     async def migrate_legacy_openai_config(self):
         existing = await self.get_sources()
         if existing:
@@ -413,7 +499,7 @@ class Database:
                 "is_active": legacy.get("is_active", 1),
             }
         )
-        model_name = legacy.get("model_name") or "gpt-image-1"
+        model_name = legacy.get("model_name") or constants.PLATFORM_DEFAULTS["openai"]["model_default"]
         await self.save_source_model(
             {
                 "id": "legacy_openai_model",
@@ -440,6 +526,9 @@ class Database:
             "proxy": row[7],
             "is_active": row[8],
             "response_format": row[9] if len(row) > 9 else "openai",
+            "upload_config_json": (row[10] if len(row) > 10 and row[10] else "{}"),
+            "extra_config_json": (row[11] if len(row) > 11 and row[11] else "{}"),
+            "allow_agent_call": 1 if (len(row) <= 12 or row[12] is None) else int(bool(row[12])),
         }
 
     def _row_to_source_model(self, row) -> dict:
@@ -454,6 +543,7 @@ class Database:
             "sort_order": row[7],
             "is_active": row[8],
             "reference_image_enabled": bool(row[9]) if len(row) > 9 else False,
+            "capabilities_json": (row[10] if len(row) > 10 and row[10] else "{}"),
         }
 
     # 提示词模板 CRUD
@@ -522,8 +612,8 @@ class Database:
             (task_id, platform_id, prompt, negative_prompt, params, image_path,
              thumbnail_path, seed, status, error, created_at, completed_at,
              source_id, model_config_id, request_url, request_payload, response_summary,
-             diagnostic, result_paths_json, category, tags)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             diagnostic, result_paths_json, category, tags, origin)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
             (
                 record["task_id"],
@@ -547,6 +637,7 @@ class Database:
                 json.dumps(record.get("result_paths_json", []), ensure_ascii=False),
                 record.get("category"),
                 record.get("tags"),
+                record.get("origin") or "desktop",
             ),
         )
 
@@ -557,7 +648,7 @@ class Database:
         return [self._row_to_history(r) for r in rows]
 
     async def search_history(
-        self, query: str = "", status: str = "", limit: int = 60, offset: int = 0
+        self, query: str = "", status: str = "", limit: int = 60, offset: int = 0, origin: str = ""
     ) -> tuple[list[dict], int]:
         """Filter before pagination, including records beyond the first page."""
         clauses, values = [], []
@@ -568,6 +659,12 @@ class Database:
         if status:
             clauses.append("status = ?")
             values.append(status)
+        if origin:
+            if origin == "mcp":
+                clauses.append("(origin = 'mcp' OR origin LIKE 'mcp:%')")
+            else:
+                clauses.append("COALESCE(origin, 'desktop') = ?")
+                values.append(origin)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         count = await self.fetchone("SELECT COUNT(*) FROM generation_history" + where, values)
         rows = await self.fetchall(
@@ -575,6 +672,116 @@ class Database:
             [*values, max(1, min(limit, 200)), max(0, offset)],
         )
         return [self._row_to_history(row) for row in rows], count[0] if count else 0
+
+    async def get_generation_stats(self, since_iso: str | None = None) -> dict[str, Any]:
+        """Compute generation statistics across desktop, CLI, and MCP origins."""
+        from datetime import datetime
+
+        clauses = []
+        values: list[Any] = []
+        if since_iso:
+            clauses.append("created_at >= ?")
+            values.append(since_iso)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        rows = await self.fetchall(
+            "SELECT id, status, result_paths_json, image_path, COALESCE(origin, 'desktop'), source_id, created_at "
+            "FROM generation_history" + where,
+            values,
+        )
+        today_prefix = datetime.now().strftime("%Y-%m-%d")
+        total_tasks = 0
+        completed_tasks = 0
+        failed_tasks = 0
+        total_images = 0
+        today_tasks = 0
+        today_images = 0
+        latest_id = 0
+        latest_created_at = ""
+        by_origin: dict[str, dict[str, int]] = {}
+        by_source: dict[str, dict[str, Any]] = {}
+
+        for row in rows:
+            row_id, status, result_paths_json, image_path, origin, source_id, created_at = row
+            total_tasks += 1
+            if row_id and row_id > latest_id:
+                latest_id = row_id
+            created_str = str(created_at or "")
+            if created_str > latest_created_at:
+                latest_created_at = created_str
+            try:
+                paths = json.loads(result_paths_json) if result_paths_json else []
+                if not isinstance(paths, list):
+                    paths = []
+            except json.JSONDecodeError:
+                paths = []
+            if not paths and image_path:
+                paths = [image_path]
+            image_count = len(paths) if status == "COMPLETED" else 0
+            total_images += image_count
+            if status == "COMPLETED":
+                completed_tasks += 1
+            elif status == "FAILED":
+                failed_tasks += 1
+            if created_str.startswith(today_prefix):
+                today_tasks += 1
+                today_images += image_count
+
+            origin_key = "mcp" if origin.startswith("mcp") else (origin or "desktop")
+            bucket = by_origin.setdefault(origin_key, {"tasks": 0, "completed": 0, "failed": 0, "images": 0})
+            bucket["tasks"] += 1
+            if status == "COMPLETED":
+                bucket["completed"] += 1
+            elif status == "FAILED":
+                bucket["failed"] += 1
+            bucket["images"] += image_count
+
+            src_key = source_id or "local"
+            src_bucket = by_source.setdefault(src_key, {"source_id": src_key, "tasks": 0, "completed": 0, "images": 0})
+            src_bucket["tasks"] += 1
+            if status == "COMPLETED":
+                src_bucket["completed"] += 1
+            src_bucket["images"] += image_count
+
+        return {
+            "total_tasks": total_tasks,
+            "completed_tasks": completed_tasks,
+            "failed_tasks": failed_tasks,
+            "total_images": total_images,
+            "today_tasks": today_tasks,
+            "today_images": today_images,
+            "by_origin": by_origin,
+            "by_source": list(by_source.values()),
+            "latest_history_id": latest_id,
+            "latest_created_at": latest_created_at,
+        }
+
+    async def get_sync_fingerprint(self) -> dict[str, Any]:
+        """Lightweight fingerprint for cross-process desktop auto-refresh."""
+        h_row = await self.fetchone(
+            "SELECT COALESCE(MAX(id), 0), COUNT(*), COALESCE(MAX(completed_at), '') FROM generation_history"
+        )
+        s_row = await self.fetchone(
+            "SELECT COUNT(*), COALESCE(GROUP_CONCAT("
+            "id || '|' || name || '|' || interface_type || '|' || api_base_url || '|' || is_active || '|' || "
+            "COALESCE(allow_agent_call, 1) || '|' || CASE WHEN api_key_encrypted IS NOT NULL THEN 1 ELSE 0 END || '|' || "
+            "COALESCE(upload_config_json, '') || '|' || COALESCE(extra_config_json, '')"
+            "), '') FROM sources"
+        )
+        m_row = await self.fetchone(
+            "SELECT COUNT(*), COALESCE(GROUP_CONCAT("
+            "id || '|' || source_id || '|' || model_id || '|' || is_active || '|' || "
+            "COALESCE(reference_image_enabled, 0) || '|' || COALESCE(capabilities_json, '')"
+            "), '') FROM source_models"
+        )
+        return {
+            "history_max_id": h_row[0] if h_row else 0,
+            "history_count": h_row[1] if h_row else 0,
+            "history_latest_completed": h_row[2] if h_row else "",
+            "source_count": s_row[0] if s_row else 0,
+            "source_sig": s_row[1] if s_row else "",
+            "model_count": m_row[0] if m_row else 0,
+            "model_sig": m_row[1] if m_row else "",
+        }
 
     async def update_history_status(self, task_id: str, status: str, **kwargs):
         for key in kwargs:
@@ -630,4 +837,5 @@ class Database:
             "result_paths": json.loads(row[19]) if len(row) > 19 and row[19] else ([row[6]] if row[6] else []),
             "category": row[20] if len(row) > 20 else None,
             "tags": row[21] if len(row) > 21 else None,
+            "origin": row[22] if len(row) > 22 and row[22] else "desktop",
         }

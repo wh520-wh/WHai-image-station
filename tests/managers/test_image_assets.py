@@ -63,6 +63,40 @@ def test_resize_does_not_enlarge_small_images(local_images):
     assert (result["width"], result["height"]) == (32, 24)
 
 
+def test_crop_uses_oriented_normalized_coordinates_and_keeps_pixels(local_images):
+    original = local_images / "crop.png"
+    image = Image.new("RGBA", (80, 40), (30, 100, 50, 90))
+    image.putpixel((20, 10), (200, 10, 20, 80))
+    image.save(original)
+    before = original.read_bytes()
+    result = image_assets.process_image(str(original), "crop", "PNG", 2048, 85, crop=[0.25, 0.25, 0.75, 0.75])
+    with Image.open(result["path"]) as cropped:
+        assert cropped.size == (40, 20)
+        assert cropped.getpixel((0, 0)) == (200, 10, 20, 80)
+    assert original.read_bytes() == before
+
+
+@pytest.mark.parametrize("rotation,expected_size,expected_corner", [(90, (40, 80), (39, 0)), (180, (80, 40), (79, 39)), (270, (40, 80), (0, 79))])
+def test_rotation_saves_clockwise_pixels(local_images, rotation, expected_size, expected_corner):
+    original = local_images / "rotate.png"
+    image = Image.new("RGB", (80, 40), "green")
+    image.putpixel((0, 0), (255, 0, 0))
+    image.save(original)
+    result = image_assets.process_image(str(original), "rotate", "PNG", 2048, 85, rotation=rotation)
+    with Image.open(result["path"]) as rotated:
+        assert rotated.size == expected_size
+        assert rotated.getpixel(expected_corner) == (255, 0, 0)
+
+
+@pytest.mark.parametrize("crop", [[0, 0, 0, 1], [-0.1, 0, 1, 1], [0, 0, 1.1, 1], [0, float("nan"), 1, 1]])
+def test_invalid_crop_never_creates_an_output(local_images, crop):
+    original = local_images / "crop.png"
+    Image.new("RGB", (32, 24)).save(original)
+    with pytest.raises(ValueError):
+        image_assets.process_image(str(original), "crop", "PNG", 2048, 85, crop=crop)
+    assert not (local_images / "edits").exists()
+
+
 def test_failed_processing_leaves_no_partial_output(local_images, monkeypatch):
     original = local_images / "source.png"
     Image.new("RGB", (32, 24), "green").save(original)
@@ -137,3 +171,43 @@ def test_processed_output_is_not_reopened_for_metadata(local_images, monkeypatch
     result = image_assets.process_image(str(original), "resize", "JPEG", 64, 85)
     assert Path(result["path"]) not in opened_paths
     assert (result["width"], result["height"]) == (64, 48)
+
+
+def test_export_keeps_existing_files_and_handles_duplicate_source_names(local_images):
+    results = []
+    for color in ("green", "blue"):
+        original = local_images / f"{color}.png"
+        Image.new("RGB", (32, 24), color).save(original)
+        result = image_assets.process_image(str(original), "convert", "WebP", 1024, 85)
+        results.append((result["path"], "photo.png"))
+    exported = local_images / "exported"
+    exported.mkdir()
+    (exported / "photo.webp").write_bytes(b"keep existing")
+    count, errors = image_assets.export_processed_images(results + [(str(local_images / "missing.png"), "missing.png")], str(exported))
+    assert count == 2 and len(errors) == 1
+    assert (exported / "photo.webp").read_bytes() == b"keep existing"
+    assert (exported / "photo_1.webp").read_bytes() == Path(results[0][0]).read_bytes()
+    assert (exported / "photo_2.webp").read_bytes() == Path(results[1][0]).read_bytes()
+    assert not (exported / "missing.png").exists()
+
+
+def test_export_failure_cleans_partial_file_and_continues(local_images, monkeypatch):
+    original = local_images / "source.png"
+    Image.new("RGB", (32, 24), "green").save(original)
+    before = original.read_bytes()
+    copy = image_assets.shutil.copyfileobj
+    attempts = []
+
+    def fail_once(source, target):
+        attempts.append(target.name)
+        if len(attempts) == 1:
+            target.write(b"partial")
+            raise OSError("disk failure")
+        copy(source, target)
+
+    monkeypatch.setattr(image_assets.shutil, "copyfileobj", fail_once)
+    exported = local_images / "exported"
+    count, errors = image_assets.export_processed_images([(str(original), "first.png"), (str(original), "second.png")], str(exported))
+    assert count == 1 and len(errors) == 1
+    assert not (exported / "first.png").exists()
+    assert (exported / "second.png").read_bytes() == original.read_bytes() == before

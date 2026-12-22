@@ -57,6 +57,8 @@ class TaskChainManager:
     async def create_chain(self, chain_data: dict) -> str:
         chain_data = dict(chain_data, tasks=[await retain_settings(task) for task in chain_data.get("tasks", [])])
         chain_id = chain_data.get("id") or str(uuid.uuid4())
+        if chain_id in self._chains:
+            await self.stop_chain(chain_id)
         chain = self._chain_from_data(chain_data, chain_id)
         await self._save_chain(chain)
         self._chains[chain_id] = chain
@@ -120,8 +122,16 @@ class TaskChainManager:
             self._notify_status(self._chains[chain_id])
 
     async def stop_chain(self, chain_id: str) -> None:
-        if chain_id in self._executors:
-            self._executors[chain_id].stop()
+        executor = self._executors.get(chain_id)
+        if executor and hasattr(executor, "stop"):
+            executor.stop()
+        thread = self._background_threads.get(chain_id)
+        if thread and thread.is_alive():
+            # Final persistence must finish before callers can replace or delete the chain.
+            await asyncio.to_thread(thread.join, 2)
+            if thread.is_alive():
+                raise RuntimeError("生成流程仍在退出，请稍后重试。")
+        if executor and chain_id in self._chains:
             self._chains[chain_id].status = "idle"
             self._notify_status(self._chains[chain_id])
 
@@ -136,22 +146,19 @@ class TaskChainManager:
         return chain.to_dict() if chain else None
 
     def delete_chain(self, chain_id: str) -> bool:
-        removed = self._chains.get(chain_id)
-        if not removed:
+        if chain_id not in self._chains:
             return False
-        if self.db:
-            try:
-                from src.config.event_loop import run_async
+        try:
+            from src.config.event_loop import run_async
 
-                run_async(self._delete_chain(chain_id))
-            except Exception:
-                return False
-        self._discard_chain(chain_id)
-        return True
+            return run_async(self.delete_chain_async(chain_id))
+        except Exception:
+            return False
 
     async def delete_chain_async(self, chain_id: str) -> bool:
         if chain_id not in self._chains:
             return False
+        await self.stop_chain(chain_id)
         await self._delete_chain(chain_id)
         self._discard_chain(chain_id)
         return True

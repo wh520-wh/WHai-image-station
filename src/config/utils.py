@@ -27,6 +27,29 @@ def parse_headers(raw_headers: Any) -> dict[str, str]:
     return {str(key): str(value) for key, value in parsed.items()}
 
 
+def parse_json_dict(raw: Any) -> dict[str, Any]:
+    """Parse a JSON object from dict, JSON string, or None into a plain dict."""
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return dict(raw)
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    return dict(parsed) if isinstance(parsed, dict) else {}
+
+
+def is_sensitive_key(key: str) -> bool:
+    lowered = str(key).lower()
+    return any(word in lowered for word in ("authorization", "key", "token", "secret", "cookie", "password"))
+
+
+def strip_sensitive_headers(raw_headers: Any) -> dict[str, str]:
+    """Remove sensitive header entries for safe export or display."""
+    return {k: v for k, v in parse_headers(raw_headers).items() if not is_sensitive_key(k)}
+
+
 def safe_int(value: Any, default: int = 0) -> int:
     """Convert value to int, returning default on any conversion failure."""
     try:

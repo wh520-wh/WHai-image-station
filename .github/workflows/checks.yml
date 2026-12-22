@@ -45,8 +45,17 @@ jobs:
           }
           $report = Get-Content -LiteralPath (Join-Path $checkDirectory 'report.json') -Raw | ConvertFrom-Json
           $expectedPages = @('create', 'gallery', 'prompts', 'sources', 'tools', 'settings')
-          if (-not $report.ready -or -not $report.icon_loaded -or -not $report.tools_checked -or $report.warnings.Count -ne 0 -or ($report.pages -join ',') -ne ($expectedPages -join ',')) {
+          if (-not $report.ready -or -not $report.icon_loaded -or -not $report.tools_checked -or -not $report.batch_tools_checked -or -not $report.crop_checked -or -not $report.rotation_checked -or -not $report.storage_checked -or $report.warnings.Count -ne 0 -or ($report.pages -join ',') -ne ($expectedPages -join ',')) {
             throw 'Packaged startup report failed readiness, icon, navigation, local tool or QML warning checks.'
+          }
+          $secondProcess = Start-Process -FilePath $executable -ArgumentList ('"--smoke-test={0}"' -f $checkDirectory) -PassThru -WindowStyle Hidden
+          if (-not $secondProcess.WaitForExit(30000)) {
+            Stop-Process -Id $secondProcess.Id
+            throw 'Packaged batch recovery did not exit within 30 seconds.'
+          }
+          $report = Get-Content -LiteralPath (Join-Path $checkDirectory 'report.json') -Raw | ConvertFrom-Json
+          if ($secondProcess.ExitCode -ne 0 -or $report.restored_batch_count -ne 2) {
+            throw 'Packaged application did not restore the two saved local batch items.'
           }
           $report | ConvertTo-Json -Depth 3
       - name: Save packaged startup report
