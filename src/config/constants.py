@@ -1,7 +1,7 @@
 import os
 
 APP_NAME = "WHai Image Station"
-APP_VERSION = "1.1.0"
+APP_VERSION = "2.0.0"
 
 USER_HOME = os.path.expanduser("~")
 DEFAULT_SAVE_DIR = os.path.join(USER_HOME, "Pictures", "imageMaker")
