@@ -2,23 +2,25 @@
 
 ## 环境搭建
 
-- Python 3.10+（推荐 3.12），Windows 10/11（桌面端主目标）；CLI 与 MCP 兼容 macOS / Linux。
-- Qt 运行依赖固定为 `PySide6==6.11.1`，CLI 交互终端依赖 `prompt_toolkit>=3.0.48,<4`。
+- Python 3.10+（推荐 3.12），Windows 10/11（桌面端主目标）；CLI 与 MCP 零 Qt 依赖，兼容 macOS / Linux / WSL。
+- 桌面端依赖 `PySide6==6.11.1` 作为 optional extra（`[desktop]`）；CLI 与 MCP 核心仅依赖 `httpx`、`Pillow`、`cryptography`、`aiosqlite`、`prompt_toolkit`。
 
 ```powershell
 git clone https://github.com/wh520-wh/WHai-image-station.git
 cd WHai-image-station
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[dev,build]"
+# 完整开发环境（桌面端 + 测试 + 打包）
+.\.venv\Scripts\python.exe -m pip install -e ".[desktop,dev,build]"
+# 若仅开发/使用轻量 CLI 与 MCP（无 Qt）：
+.\.venv\Scripts\python.exe -m pip install -e .
 ```
 
 ## 常用运行与检查
 
 ```powershell
-# 启动桌面端 / 交互式 CLI / 旧 Widgets 对照界面
+# 启动 QML 桌面端 / 交互式 CLI
 .\.venv\Scripts\python.exe -m src.main
 .\.venv\Scripts\python.exe -m src.cli.main
-.\.venv\Scripts\python.exe -m src.main --widgets
 
 # 静态检查与离线全量测试（不触发真实付费 API）
 $env:QT_QPA_PLATFORM = "offscreen"
@@ -40,11 +42,11 @@ Windows 打包采用单 spec 双入口（`WHai-image-station.exe` GUI + `whai.ex
 .\.venv\Scripts\python.exe build.py
 ```
 
-`.github/workflows/checks.yml` 在 Windows Python 3.12 上依次执行：
-1. `ruff check src build.py tools` 与 `pyright --pythonpath <python> src`
-2. 离屏全量 `pytest -q`
-3. `python build.py` 构建便携目录
-4. 打包冒烟检查：`WHai-image-station.exe --smoke-test=<临时目录>`（验证 7 个页面、图标、离线批处理/裁切/旋转/存储扫描、0 QML 警告及二次启动批次恢复）与 `whai.exe --help`、`whai.exe --json mcp doctor`。
+`.github/workflows/checks.yml` 在每次 Push / PR 上执行两个任务：
+1. **Windows 完整检查（`offline`）**：`ruff`、`pyright`、离屏全量 `pytest -q`、`python build.py` 构建便携目录，以及 7 页打包冒烟与 `whai.exe mcp doctor`。
+2. **Linux 无 Qt 检查（`cli-linux`）**：仅执行 `pip install .`（确认未安装 `PySide6`），验证 `whai --help`、`whai mcp doctor` 与无头核心测试全部通过。
+
+`.github/workflows/release.yml` 在推送 `v*` Tag（或手动 `workflow_dispatch`）时自动运行测试、打包、双 EXE 冒烟并生成 ZIP + SHA256 校验文件上传至 GitHub Releases。
 
 离线性能基线脚本为 `python tools/benchmark.py --output .imageMaker/performance.json`，口径与记录见 [performance-baseline.md](performance-baseline.md)。
 

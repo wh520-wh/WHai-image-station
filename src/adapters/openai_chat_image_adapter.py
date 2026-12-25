@@ -84,25 +84,56 @@ class OpenAIChatImageAdapter(BaseAdapter):
         model_name = config.model_name or str(params.get("model") or "")
         prompt_text = self._build_prompt_text(task, caps)
 
-        if task.reference_image_path:
+        ref_paths = task.get_reference_paths()
+        mask_path = task.mask_image_path
+        if ref_paths:
             if not caps.get("reference", True):
                 raise ValueError("当前模型未开启参考图支持，请在来源设置中开启参考图能力。")
             transport = str(caps.get("reference_transport") or "data_uri")
             if transport == "multipart":
                 transport = "data_uri"
             client = self.get_http_client(config)
-            prepared = await self._uploader.prepare_reference(
-                task.reference_image_path,
-                transport,
-                config,
-                client,
-                provider_headers=headers,
-            )
-            image_url_value = prepared.url if prepared.url and transport in {"url_only", "data_uri"} else prepared.data_uri
-            content: Any = [
-                {"type": "text", "text": prompt_text},
-                {"type": "image_url", "image_url": {"url": image_url_value}},
-            ]
+            if mask_path:
+                prompt_text = (
+                    f"{prompt_text}\n\n"
+                    "Inpainting mask instruction: The final attached image is the edit mask; "
+                    "only regenerate the masked/transparent regions while preserving all other areas."
+                )
+            content_parts: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
+            for idx, ref_item in enumerate(ref_paths, start=1):
+                label = (
+                    f"准备/上传参考图 ({idx}/{len(ref_paths)})"
+                    if len(ref_paths) > 1
+                    else "准备/上传参考图"
+                )
+                await self.report_progress(task, 2.0, 5.0, label)
+                prepared = await self._uploader.prepare_reference(
+                    ref_item,
+                    transport,
+                    config,
+                    client,
+                    provider_headers=headers,
+                )
+                image_url_value = (
+                    prepared.url if prepared.url and transport in {"url_only", "data_uri"} else prepared.data_uri
+                )
+                content_parts.append({"type": "image_url", "image_url": {"url": image_url_value}})
+            if mask_path:
+                await self.report_progress(task, 2.5, 5.0, "准备局部重绘蒙版")
+                prepared_mask = await self._uploader.prepare_reference(
+                    mask_path,
+                    transport,
+                    config,
+                    client,
+                    provider_headers=headers,
+                )
+                mask_url_value = (
+                    prepared_mask.url
+                    if prepared_mask.url and transport in {"url_only", "data_uri"}
+                    else prepared_mask.data_uri
+                )
+                content_parts.append({"type": "image_url", "image_url": {"url": mask_url_value}})
+            content: Any = content_parts
         else:
             content = prompt_text
 
@@ -201,6 +232,12 @@ class OpenAIChatImageAdapter(BaseAdapter):
         payload: dict[str, Any] = {}
         try:
             payload = await self.build_chat_payload(task, config, headers)
+            await self.report_progress(
+                task,
+                3.0,
+                5.0,
+                f"正在调用 {config.source_name or config.name} / {config.model_display_name or config.model_name}",
+            )
             client = self.get_http_client(config)
             response = await client.post(url, json=payload, headers=headers)
             response.raise_for_status()
@@ -215,6 +252,7 @@ class OpenAIChatImageAdapter(BaseAdapter):
                 return GenerationResult(success=False, error=original, raw_response={"diagnostic": diagnostic})
 
             os.makedirs(constants.GENERATIONS_DIR, exist_ok=True)
+            await self.report_progress(task, 4.0, 5.0, f"下载并保存 {len(refs)} 张图片")
             image_paths = await self.save_image_refs(refs, task, config)
             diagnostic = self._build_diagnostic(Category.UNKNOWN, url, payload, duration_ms, config, None)
             return GenerationResult(

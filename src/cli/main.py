@@ -9,7 +9,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from src.cli.local_output import copy_edited_to_dir, copy_generated_to_dir, parse_inline_reference
+from src.cli.local_output import copy_edited_to_dir, copy_generated_to_dir, parse_inline_references
+from src.cli.spinner import TerminalSpinner
 from src.config import constants, encryption
 from src.config.providers import INTERFACE_LABELS, PROVIDER_PRESETS, make_preset, model_capabilities
 from src.config.utils import parse_json_dict
@@ -362,33 +363,41 @@ async def _cmd_gen(args) -> int:
 
     cwd = Path.cwd()
     prompt_text = args.prompt
-    ref_image = args.reference or ""
-    if not ref_image:
-        prompt_text, inline_ref = parse_inline_reference(prompt_text, cwd=cwd)
-        if inline_ref:
-            ref_image = inline_ref
+    explicit_refs: list[str] = [str(r).strip() for r in (args.reference or []) if str(r or "").strip()]
+    mask_image = str(getattr(args, "mask", "") or "").strip()
+    prompt_text, inline_refs, inline_mask = parse_inline_references(prompt_text, cwd=cwd)
+    merged_refs: list[str] = []
+    for item in (*explicit_refs, *inline_refs):
+        if item and item not in merged_refs:
+            merged_refs.append(item)
+    if not mask_image and inline_mask:
+        mask_image = inline_mask
     if not prompt_text.strip():
         raise ValueError("提示词不能为空。")
 
     db = await open_database(args.db)
     try:
-        result = await generate_image(
-            db,
-            prompt=prompt_text,
-            source=args.source or "",
-            model=args.model or "",
-            size=args.size or "",
-            quality=args.quality or "",
-            n=args.n,
-            seed=args.seed,
-            negative_prompt=args.negative_prompt or "",
-            reference_image=ref_image,
-            output_format=args.output_format,
-            transparent=args.transparent,
-            extra_body=extra_body,
-            output_path=args.output or "",
-            origin="cli",
-        )
+        use_spinner = (not args.json) and sys.stderr.isatty()
+        async with TerminalSpinner("预检来源与模型配置…", enabled=use_spinner) as spinner:
+            result = await generate_image(
+                db,
+                prompt=prompt_text,
+                source=args.source or "",
+                model=args.model or "",
+                size=args.size or "",
+                quality=args.quality or "",
+                n=args.n,
+                seed=args.seed,
+                negative_prompt=args.negative_prompt or "",
+                reference_images=merged_refs,
+                mask_image=mask_image,
+                output_format=args.output_format,
+                transparent=args.transparent,
+                extra_body=extra_body,
+                output_path=args.output or "",
+                origin="cli",
+                progress_callback=spinner.update if use_spinner else None,
+            )
         local_paths: list[str] = []
         local_warn = ""
         if result["success"] and not args.output and not args.no_local:
@@ -695,7 +704,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("-n", type=int, default=1, help="生成数量")
     p_gen.add_argument("--seed", type=int, default=None, help="随机种子")
     p_gen.add_argument("--negative-prompt", default="", help="负向提示词")
-    p_gen.add_argument("-r", "--reference", default="", help="参考图本地路径或 HTTP(S) URL")
+    p_gen.add_argument("-r", "--reference", action="append", default=[], help="参考图本地路径或 HTTP(S) URL（可多次指定实现多图融合）")
+    p_gen.add_argument("--mask", default="", help="局部重绘蒙版图片路径或 URL（透明区域表示需要重绘的区域）")
     p_gen.add_argument("--format", dest="output_format", default="png", choices=["png", "jpeg", "webp"])
     p_gen.add_argument("--transparent", action="store_true", help="透明背景（支持 PNG/WebP）")
     p_gen.add_argument("--extra-body", default="", help="额外透传给中转站的 JSON 对象")
@@ -775,6 +785,7 @@ _GEN_SHORTCUT_FLAGS = frozenset(
         "--negative-prompt",
         "-r",
         "--reference",
+        "--mask",
         "--format",
         "--transparent",
         "--extra-body",

@@ -97,20 +97,6 @@ def test_openai_validate_config_uses_custom_headers_and_normalized_url(monkeypat
     assert captured["headers"]["X-Relay-Key"] == "abc"
 
 
-
-def test_generation_panel_omits_model_param_because_model_is_configured_in_settings():
-    import sys
-    from PySide6.QtWidgets import QApplication
-    from src.managers.queue_manager import QueueManager
-    from src.widgets.generation_panel import GenerationPanel
-
-    app = QApplication.instance() or QApplication(sys.argv)
-    panel = GenerationPanel(QueueManager())
-
-    assert "model" not in panel._get_params()
-
-
-
 def test_openai_validate_config_rejects_unauthorized(monkeypatch):
     class Response:
         status_code = 401

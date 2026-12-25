@@ -19,8 +19,8 @@ jobs:
         run: |
           $pythonExecutable = (python -c "import sys; print(sys.executable)").Trim()
           "WHAI_PYTHON=$pythonExecutable" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Install development and build dependencies
-        run: '& $env:WHAI_PYTHON -m pip install -e ".[dev,build]"'
+      - name: Install desktop, dev, and build dependencies
+        run: '& $env:WHAI_PYTHON -m pip install -e ".[desktop,dev,build]"'
       - name: Report runtime versions
         run: '& $env:WHAI_PYTHON -c "import sys, PySide6; from PySide6.QtCore import qVersion; print(sys.version); print(''PySide6'', PySide6.__version__, ''Qt'', qVersion())"'
       - name: Lint
@@ -75,3 +75,23 @@ jobs:
           path: ${{ runner.temp }}/whai-package-smoke/report.json
           if-no-files-found: ignore
           retention-days: 7
+
+  cli-linux:
+    name: Lightweight CLI & MCP (Linux, zero Qt)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install core CLI/MCP package only (no PySide6)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pytest pytest-asyncio
+      - name: Verify PySide6 is not installed and CLI + MCP work cleanly
+        run: |
+          python -c "import importlib.util; assert importlib.util.find_spec('PySide6') is None"
+          whai --help
+          whai --json --db /tmp/whai-linux-smoke.db mcp doctor
+          pytest -q tests/test_cli_and_mcp.py tests/test_interactive_cli.py tests/test_node_health_and_preflight.py tests/test_v21_features.py

@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from src.managers.generation_service import (
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
+DEFAULT_PROGRESS_HEARTBEAT_SECONDS = 3.0
 
 SERVER_INSTRUCTIONS = (
     "WHai Image Station is the user's local unified image generation and processing hub "
@@ -74,7 +76,17 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "n": {"type": "integer", "minimum": 1, "description": "Number of images to generate in this call (default 1, capped by mcp_max_per_call, default 3)."},
                 "seed": {"type": "integer", "description": "Optional integer random seed for models that support seeds."},
                 "negative_prompt": {"type": "string", "description": "Optional negative prompt for models that support it."},
-                "reference_image": {"type": "string", "description": "Optional local image path or HTTP(S) image URL for reference/img2img editing."},
+                "reference_image": {"type": "string", "description": "Optional single local image path or HTTP(S) URL for reference/img2img editing (alias for reference_images[0])."},
+                "reference_images": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 8,
+                    "description": "Optional list of up to 8 local image paths or HTTP(S) URLs for multi-image fusion / subject+style reference editing.",
+                },
+                "mask_image": {
+                    "type": "string",
+                    "description": "Optional local PNG/image path or HTTP(S) URL specifying the inpainting mask (transparent pixels mark regions to edit; requires at least one reference image).",
+                },
                 "output_format": {"type": "string", "enum": ["png", "jpeg", "webp"], "default": "png"},
                 "transparent": {"type": "boolean", "default": False, "description": "Request transparent background (PNG/WebP on supported models)."},
                 "extra_body": {"type": "object", "description": "Optional extra JSON fields passed through to relay/provider APIs."},
@@ -210,11 +222,52 @@ class McpStdioServer:
         db_path: str | None = None,
         client_label: str = "",
         send_notification: SendNotificationFn | None = None,
+        heartbeat_interval: float = DEFAULT_PROGRESS_HEARTBEAT_SECONDS,
     ):
         self.db_path = db_path
         self.client_label = client_label.strip()
         self.negotiated_version = LATEST_PROTOCOL_VERSION
         self._send_notification = send_notification
+        self._heartbeat_interval = max(0.05, float(heartbeat_interval))
+        self._active_requests: dict[tuple[str, str], asyncio.Task[Any]] = {}
+        self._cancelled_requests: set[tuple[str, str]] = set()
+
+    @staticmethod
+    def _request_key(req_id: Any) -> tuple[str, str]:
+        return (type(req_id).__name__, str(req_id))
+
+    def register_inflight(self, req_id: Any, task: asyncio.Task[Any]) -> None:
+        if req_id is None:
+            return
+        key = self._request_key(req_id)
+        if key in self._cancelled_requests:
+            task.cancel()
+            return
+        self._active_requests[key] = task
+
+    def finish_inflight(self, req_id: Any) -> None:
+        if req_id is None:
+            return
+        key = self._request_key(req_id)
+        self._active_requests.pop(key, None)
+        self._cancelled_requests.discard(key)
+
+    def is_cancelled(self, req_id: Any) -> bool:
+        if req_id is None:
+            return False
+        return self._request_key(req_id) in self._cancelled_requests
+
+    def cancel_request(self, req_id: Any, reason: str = "") -> bool:
+        if req_id is None:
+            return False
+        key = self._request_key(req_id)
+        self._cancelled_requests.add(key)
+        task = self._active_requests.get(key)
+        if task is not None and not task.done():
+            logging.getLogger(__name__).info("Cancelling MCP request %r (%s)", req_id, reason or "client requested")
+            task.cancel()
+            return True
+        return False
 
     @property
     def origin_tag(self) -> str:
@@ -242,6 +295,11 @@ class McpStdioServer:
 
         # Notifications have no `id` and expect no reply.
         if msg_id is None:
+            if method == "notifications/cancelled":
+                req_id = params.get("requestId")
+                reason = str(params.get("reason") or "")
+                self.cancel_request(req_id, reason=reason)
+                return None
             if method == "notifications/initialized":
                 return None
             return None
@@ -258,12 +316,17 @@ class McpStdioServer:
                 return self._ok_response(msg_id, {"tools": TOOLS_SPEC})
             if method == "tools/call":
                 result = await self._handle_tools_call(params)
+                if self.is_cancelled(msg_id):
+                    return None
                 return self._ok_response(msg_id, result)
             if method == "resources/list":
                 return self._ok_response(msg_id, {"resources": []})
             if method == "prompts/list":
                 return self._ok_response(msg_id, {"prompts": []})
             return self._error_response(msg_id, -32601, f"Method not found: {method}")
+        except asyncio.CancelledError:
+            # Per MCP spec, cancelled requests MUST NOT produce a response.
+            return None
         except Exception as exc:
             logging.getLogger(__name__).exception("Unhandled MCP error for method %s", method)
             return self._error_response(msg_id, -32603, str(exc) or exc.__class__.__name__)
@@ -297,22 +360,40 @@ class McpStdioServer:
         raw_meta = params.get("_meta")
         meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
         progress_token = meta.get("progressToken")
+        progress_state = {"current": 0.0, "total": 5.0, "last_sent": time.monotonic(), "started": time.monotonic(), "message": "准备中"}
 
-        async def _progress(current: float, total: float, text: str):
+        async def _send_progress(current: float, total: float, text: str):
             if progress_token is None or self._send_notification is None:
                 return
+            next_val = max(progress_state["current"], float(current))
+            progress_state["current"] = next_val
+            progress_state["total"] = float(total)
+            progress_state["last_sent"] = time.monotonic()
+            if text:
+                progress_state["message"] = text
             await self._send_notification(
                 {
                     "jsonrpc": "2.0",
                     "method": "notifications/progress",
                     "params": {
                         "progressToken": progress_token,
-                        "progress": current,
-                        "total": total,
+                        "progress": round(next_val, 3),
+                        "total": float(total),
                         "message": text,
                     },
                 }
             )
+
+        async def _heartbeat_loop():
+            while True:
+                await asyncio.sleep(self._heartbeat_interval)
+                now = time.monotonic()
+                if now - progress_state["last_sent"] < self._heartbeat_interval * 0.85:
+                    continue
+                elapsed = int(now - progress_state["started"])
+                next_p = min(progress_state["total"] - 0.1, progress_state["current"] + 0.05)
+                msg = f"{progress_state['message']}（已耗时 {elapsed}s）"
+                await _send_progress(next_p, progress_state["total"], msg)
 
         db = await open_database(self.db_path)
         try:
@@ -353,26 +434,45 @@ class McpStdioServer:
                 settings = await get_mcp_settings(db)
                 n_val = _opt_int(arguments, "n", 1)
                 seed_val = _opt_optional_int(arguments, "seed")
-                result = await generate_image(
-                    db,
-                    prompt=str(arguments.get("prompt") or ""),
-                    source=str(arguments.get("source") or ""),
-                    model=str(arguments.get("model") or ""),
-                    size=str(arguments.get("size") or ""),
-                    quality=str(arguments.get("quality") or ""),
-                    n=n_val,
-                    seed=seed_val,
-                    negative_prompt=str(arguments.get("negative_prompt") or ""),
-                    reference_image=str(arguments.get("reference_image") or ""),
-                    output_format=str(arguments.get("output_format") or "png"),
-                    transparent=bool(arguments.get("transparent", False)),
-                    extra_body=arguments.get("extra_body") if isinstance(arguments.get("extra_body"), dict) else None,
-                    output_path=str(arguments.get("output_path") or ""),
-                    origin=self.origin_tag,
-                    agent_only=True,
-                    max_n=int(settings["max_per_call"]),
-                    progress_callback=_progress,
-                )
+                raw_refs = arguments.get("reference_images")
+                ref_list: list[str] | None = None
+                if raw_refs is not None:
+                    if not isinstance(raw_refs, list) or not all(isinstance(x, str) for x in raw_refs):
+                        return self._tool_error("参数 reference_images 必须为字符串路径/URL 数组。")
+                    ref_list = [x.strip() for x in raw_refs if x.strip()]
+                heartbeat_task: asyncio.Task[None] | None = None
+                if progress_token is not None and self._send_notification is not None:
+                    heartbeat_task = asyncio.create_task(_heartbeat_loop())
+                try:
+                    result = await generate_image(
+                        db,
+                        prompt=str(arguments.get("prompt") or ""),
+                        source=str(arguments.get("source") or ""),
+                        model=str(arguments.get("model") or ""),
+                        size=str(arguments.get("size") or ""),
+                        quality=str(arguments.get("quality") or ""),
+                        n=n_val,
+                        seed=seed_val,
+                        negative_prompt=str(arguments.get("negative_prompt") or ""),
+                        reference_image=str(arguments.get("reference_image") or ""),
+                        reference_images=ref_list,
+                        mask_image=str(arguments.get("mask_image") or ""),
+                        output_format=str(arguments.get("output_format") or "png"),
+                        transparent=bool(arguments.get("transparent", False)),
+                        extra_body=arguments.get("extra_body") if isinstance(arguments.get("extra_body"), dict) else None,
+                        output_path=str(arguments.get("output_path") or ""),
+                        origin=self.origin_tag,
+                        agent_only=True,
+                        max_n=int(settings["max_per_call"]),
+                        progress_callback=_send_progress,
+                    )
+                finally:
+                    if heartbeat_task is not None:
+                        heartbeat_task.cancel()
+                        try:
+                            await heartbeat_task
+                        except asyncio.CancelledError:
+                            pass
                 stats = await db.get_generation_stats()
                 result["stats_snapshot"] = {
                     "today_images": stats["today_images"],
@@ -504,9 +604,15 @@ async def run_stdio_server(*, db_path: str | None = None, client_label: str = ""
     in_flight: set[asyncio.Task[None]] = set()
 
     async def _dispatch(msg: dict[str, Any]):
-        response = await server.handle_message(msg)
-        if response is not None:
-            await write_json(response)
+        req_id = msg.get("id") if isinstance(msg, dict) else None
+        try:
+            response = await server.handle_message(msg)
+            if response is not None and not server.is_cancelled(req_id):
+                await write_json(response)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            server.finish_inflight(req_id)
 
     try:
         while True:
@@ -521,14 +627,22 @@ async def run_stdio_server(*, db_path: str | None = None, client_label: str = ""
             except json.JSONDecodeError as exc:
                 await write_json(server._error_response(None, -32700, f"Parse error: {exc}"))
                 continue
-            # Handle initialize synchronously so negotiated version/clientInfo is set before concurrent calls.
-            if isinstance(message, dict) and message.get("method") == "initialize":
+            # Handle initialize and notifications/cancelled synchronously so state & cancellation apply immediately.
+            if isinstance(message, dict) and (
+                message.get("method") == "initialize"
+                or (message.get("id") is None and message.get("method") == "notifications/cancelled")
+            ):
                 await _dispatch(message)
             else:
+                req_id = message.get("id") if isinstance(message, dict) else None
                 task = asyncio.create_task(_dispatch(message))
+                if req_id is not None:
+                    server.register_inflight(req_id, task)
                 in_flight.add(task)
                 task.add_done_callback(in_flight.discard)
     finally:
+        for task in list(in_flight):
+            task.cancel()
         if in_flight:
             await asyncio.gather(*in_flight, return_exceptions=True)
         from src.adapters import get_all_adapters

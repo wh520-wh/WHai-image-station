@@ -9,6 +9,7 @@ import httpx
 from src.adapters.errors import Category, Diagnostic, Field
 from src.config import constants
 from src.config.providers import RETIRED_MODELS, model_capabilities
+from src.managers.image_assets import ensure_mask_png_bytes
 from src.managers.upload_manager import ImageUploadService
 from src.models.platform_config import PlatformConfig
 from src.models.task import GenerationTask
@@ -128,21 +129,48 @@ class OpenAIAdapter(BaseAdapter):
             if config.model_name in RETIRED_MODELS and urlsplit(config.api_base_url).hostname == "api.openai.com":
                 raise ValueError(f"官方模型 {config.model_name} 已退役，请在来源设置中选择可用的 GPT Image 模型")
             client = self.get_http_client(config)
-            if task.reference_image_path:
+            ref_paths = task.get_reference_paths()
+            mask_path = task.mask_image_path
+            if ref_paths:
                 if not caps.get("reference"):
                     raise ValueError("当前模型未开启参考图编辑，请在来源的模型能力设置中启用参考图支持")
                 transport = str(caps.get("reference_transport") or "multipart")
                 ref_field = str(caps.get("reference_field") or "image")
                 edit_endpoint = str(caps.get("edit_endpoint") or "/images/edits")
-                prepared = await self._uploader.prepare_reference(
-                    task.reference_image_path,
-                    transport,
-                    config,
-                    client,
-                    provider_headers=headers,
+                prepared_refs = []
+                for idx, ref_item in enumerate(ref_paths, start=1):
+                    label = (
+                        f"准备/上传参考图 ({idx}/{len(ref_paths)})"
+                        if len(ref_paths) > 1
+                        else "准备/上传参考图"
+                    )
+                    await self.report_progress(task, 2.0, 5.0, label)
+                    prepared_refs.append(
+                        await self._uploader.prepare_reference(
+                            ref_item,
+                            transport,
+                            config,
+                            client,
+                            provider_headers=headers,
+                        )
+                    )
+                prepared_mask = None
+                if mask_path:
+                    await self.report_progress(task, 2.5, 5.0, "准备局部重绘蒙版")
+                    prepared_mask = await self._uploader.prepare_reference(
+                        mask_path,
+                        transport,
+                        config,
+                        client,
+                        provider_headers=headers,
+                    )
+                await self.report_progress(
+                    task,
+                    3.0,
+                    5.0,
+                    f"正在调用 {config.source_name or config.name} / {config.model_display_name or config.model_name}",
                 )
                 if transport == "multipart":
-                    assert prepared.data is not None
                     generation_url = self.build_url(config.api_base_url, edit_endpoint, config)
                     multipart_headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
                     form_data = {
@@ -150,10 +178,25 @@ class OpenAIAdapter(BaseAdapter):
                         for key, value in payload.items()
                         if value is not None
                     }
+                    use_field = f"{ref_field}[]" if len(prepared_refs) > 1 and ref_field == "image" else ref_field
+                    files_payload: list[tuple[str, tuple[str, bytes, str]]] = []
+                    for p_ref in prepared_refs:
+                        assert p_ref.data is not None
+                        files_payload.append((use_field, (p_ref.filename, p_ref.data, p_ref.mime_type)))
+                    if prepared_mask is not None:
+                        assert prepared_mask.data is not None
+                        mask_bytes = await asyncio.to_thread(ensure_mask_png_bytes, prepared_mask.data)
+                        mask_name = prepared_mask.filename
+                        if not mask_name.lower().endswith(".png"):
+                            mask_name = f"{os.path.splitext(mask_name)[0]}.png"
+                        files_payload.append(("mask", (mask_name, mask_bytes, "image/png")))
+                    files_arg: object = (
+                        {files_payload[0][0]: files_payload[0][1]} if len(files_payload) == 1 else files_payload
+                    )
                     response = await client.post(
                         generation_url,
                         data=form_data,
-                        files={ref_field: (prepared.filename, prepared.data, prepared.mime_type)},
+                        files=files_arg,  # type: ignore[arg-type]
                         headers=multipart_headers,
                     )
                 else:
@@ -162,16 +205,28 @@ class OpenAIAdapter(BaseAdapter):
                     elif caps.get("edit_endpoint") and config.capabilities and "edit_endpoint" in config.capabilities:
                         generation_url = self.build_url(config.api_base_url, edit_endpoint, config)
                     json_payload = dict(payload)
-                    if transport == "url_only":
-                        json_payload[ref_field] = prepared.url
-                    elif transport == "data_uri":
-                        json_payload[ref_field] = prepared.url or prepared.data_uri
-                    elif transport == "base64_json":
-                        json_payload[ref_field] = prepared.base64_data
-                    else:
+
+                    def _encode_ref(p_item) -> str | None:
+                        if transport == "url_only":
+                            return p_item.url
+                        if transport == "data_uri":
+                            return p_item.url or p_item.data_uri
+                        if transport == "base64_json":
+                            return p_item.base64_data
                         raise ValueError(f"不支持的参考图传输方式: {transport}")
+
+                    encoded_refs = [_encode_ref(p_ref) for p_ref in prepared_refs]
+                    json_payload[ref_field] = encoded_refs[0] if len(encoded_refs) == 1 else encoded_refs
+                    if prepared_mask is not None:
+                        json_payload["mask"] = _encode_ref(prepared_mask)
                     response = await client.post(generation_url, json=json_payload, headers=headers)
             else:
+                await self.report_progress(
+                    task,
+                    3.0,
+                    5.0,
+                    f"正在调用 {config.source_name or config.name} / {config.model_display_name or config.model_name}",
+                )
                 response = await client.post(generation_url, json=payload, headers=headers)
             response.raise_for_status()
             data = response.json()
@@ -180,7 +235,7 @@ class OpenAIAdapter(BaseAdapter):
             os.makedirs(constants.GENERATIONS_DIR, exist_ok=True)
             image_refs = self._extract_image_refs(data, config.response_format)
             if not image_refs:
-                polled = await self._poll_async_task_if_needed(data, client, headers, config)
+                polled = await self._poll_async_task_if_needed(data, client, headers, config, task=task)
                 if polled is not None:
                     data = polled
                     image_refs = self._extract_image_refs(data, config.response_format)
@@ -203,6 +258,7 @@ class OpenAIAdapter(BaseAdapter):
                     error=original,
                     raw_response={"diagnostic": diagnostic},
                 )
+            await self.report_progress(task, 4.0, 5.0, f"下载并保存 {len(image_refs)} 张图片")
             image_paths = await self.save_image_refs(image_refs, task, config)
 
             diagnostic = self._build_diagnostic(
@@ -328,6 +384,8 @@ class OpenAIAdapter(BaseAdapter):
         client: httpx.AsyncClient,
         headers: dict[str, str],
         config: PlatformConfig,
+        *,
+        task: GenerationTask | None = None,
     ) -> dict | None:
         task_id = self._extract_async_task_id(initial_data)
         if not task_id:
@@ -340,9 +398,18 @@ class OpenAIAdapter(BaseAdapter):
         timeout_sec = max(10.0, float(extra_cfg.get("timeout", constants.REQUEST_TIMEOUT)))
         deadline = time.monotonic() + timeout_sec
         poll_headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+        poll_count = 0
 
         while time.monotonic() < deadline:
             await asyncio.sleep(poll_interval)
+            poll_count += 1
+            if task is not None:
+                await self.report_progress(
+                    task,
+                    min(3.9, 3.1 + poll_count * 0.05),
+                    5.0,
+                    f"轮询异步任务 {task_id[:16]}（第 {poll_count} 次）",
+                )
             response = await client.get(poll_url, headers=poll_headers)
             response.raise_for_status()
             payload = response.json()

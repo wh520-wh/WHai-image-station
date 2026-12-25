@@ -10,28 +10,31 @@
 
 - **桌面端 / CLI / MCP 三端互通**：通过命令行或 AI Agent 生成与处理的图片自动同步进入桌面作品库，带来源标记（桌面 / CLI / MCP）与用量统计，桌面端自动感知外部新增记录。
 - **多协议与中转站深度适配**：内置 OpenAI、Google Gemini、Black Forest Labs (FLUX.2)、MiniMax 官方预置，完整支持 **New-API / One-API** 三类接口（`/v1/images/*`、`/v1/chat/completions` 对话生图、Gemini `:generateContent` 反代）及异步 `GET /v1/tasks/{task_id}` 轮询。
-- **灵活参考图传输与图床上传**：按模型自定义参考图开关、额外请求体 (`extra_body`) 与四种传输方式（`multipart` / `data_uri` / `base64_json` / `url_only`），支持服务商文件接口或自定义 HTTP 上传。
-- **本地 ComfyUI 工作流**：内置默认文生图与图生图模板，支持自定义 ComfyUI API Workflow JSON 及 `{{prompt}}` / `{{seed}}` 等占位符替换，无密钥直连本机或局域网服务。
+- **多图参考融合与局部重绘（Mask）**：全栈支持最多 8 张参考图融合与透明蒙版局部重绘（桌面端内置拖拽加图、剪贴板粘贴与交互式蒙版画笔；CLI 支持多 `-r` / 多 `@图` / `--mask` / `@mask:`；MCP 支持 `reference_images` 与 `mask_image`），按模型自定义传输方式（`multipart` / `data_uri` / `base64_json` / `url_only`）与图床上传。
+- **本地 ComfyUI 工作流**：内置默认文生图与图生图模板，支持自定义 ComfyUI API Workflow JSON 及 `{{prompt}}` / `{{reference_image_1}}` / `{{mask_image}}` / `{{seed}}` 等占位符替换，无密钥直连本机或局域网服务。
 - **结构化 Node Profile 与自动发现**：支持 `whai-node-profile/v1` JSON 与单行 `whai://node/v1/...` 脱敏分享码导入导出；只读拉取远端模型列表并推断图像能力，不产生付费生图调用。
-- **多 Agent 一键接入 MCP 与配套 Skill**：一键配置 11 款主流 AI Agent 的 stdio MCP 与主动触发配套技能 `whai-image-station`，修改前自动备份原配置，提供 `whai mcp doctor` 真实握手自检。
+- **多 Agent 一键接入 MCP 与配套 Skill**：一键配置 11 款主流 AI Agent 的 stdio MCP（支持 `notifications/progress` 阶段心跳与 `notifications/cancelled` 即时取消）与主动触发配套技能 `whai-image-station`，修改前自动备份原配置，提供 `whai mcp doctor` 真实握手自检。
 - **完整桌面工作台与离线工具**：队列创作、数据库检索作品库、提示词模板、多步骤顺序流程、零费用离线图片处理（转换 / 缩放 / 压缩 / 交互裁切 / 旋转）、存储回收与 `.imbackup` 备份迁移。
 
 ## 快速开始
 
 ### 1. 安装依赖
 
-Windows 可直接双击 `start.bat`，或手动在虚拟环境中安装：
+- **仅安装轻量 CLI + MCP（零 Qt 依赖，适合 macOS / Linux / WSL 或纯命令行/Agent 用户）**：
+
+```bash
+pip install git+https://github.com/wh520-wh/WHai-image-station.git
+# 或本地源码目录
+pip install -e .
+```
+
+- **完整安装（含 QML 桌面端 + CLI + MCP）**：
+
+Windows 可直接下载 [GitHub Releases](https://github.com/wh520-wh/WHai-image-station/releases) 绿色便携包（含 `WHai-image-station.exe` 与 `whai.exe`），或从源码安装桌面扩展：
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e .
-```
-
-Linux / macOS：
-
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -e .
+.\.venv\Scripts\python.exe -m pip install -e ".[desktop]"
 ```
 
 ### 2. 启动桌面端或命令行
@@ -84,9 +87,9 @@ whai
 ```
 
 - **初次打开引导**：若本机还没有已配置的生图节点，会自动进入配置引导（支持一键接入 New-API / One-API 中转站并自动发现模型、导入 `whai://node/v1/...` 分享码、官方源或本地 ComfyUI，并可顺手一键接入本机 AI Agent）。随时可用 `whai setup` 或 `/setup` 重新运行。
-- **交互式生图工作台**：带实时底部状态栏、上下键历史记录、`/` 斜杠指令补全与 `@` 本地图片补全：
+- **交互式生图工作台**：带实时底部状态栏、阶段动态 spinner 与耗时显示（`Ctrl+C` 可中止当前生成而不退出）、上下键历史记录、`/` 斜杠指令补全与 `@` / `@mask:` 本地图片补全：
   - **直接输入描述回车**即生图，文件自动落在当前目录（例如 `./whai_极简北欧风咖啡杯_20261222_173509.png`）
-  - **行内参考图**：输入 `@./sketch.png 把背景换成清晨雪山`，单次自动带上参考图编辑
+  - **多图参考与局部重绘**：输入 `@./主体.png @./场景.jpg 融合为电影海报`，或 `@./原图.png @mask:./蒙版.png 把涂抹区域换成红霓虹招牌`
 
 常用斜杠指令：
 
@@ -95,7 +98,8 @@ whai
 | `/model [编号或ID]` | 查看或切换当前默认来源与模型 |
 | `/size 16:9` · `/quality 2K` · `/n 2` | 调整尺寸、质量/分辨率与单次生成张数 |
 | `/format webp` · `/transparent on` | 切换输出格式与透明背景 |
-| `/ref ./a.png` · `/ref clear` | 挂载或清除持续生效的参考图（支持本地路径或 URL） |
+| `/ref ./a.png` · `/ref remove 1` · `/ref clear` | 添加/管理多张参考图（最多 8 张）或清空 |
+| `/mask ./m.png` · `/mask clear` | 挂载或清除局部重绘蒙版图片 |
 | `/edit ./a.png resize 1280 webp` | 离线零费用修图（`resize` / `convert` / `compress` / `rotate` / `crop`） |
 | `/out ./img` · `/local off` | 切换当前会话输出子目录，或关闭本地落盘仅存作品库 |
 | `/open` · `/ui` | 用系统看图器打开刚生成的图 / 后台呼起桌面端界面 |
@@ -111,9 +115,10 @@ whai
 whai "极简北欧风咖啡杯产品摄影，柔和自然光"
 whai --size 16:9 -n 2 "清晨高山木屋日出"
 
-# 一句话参考图编辑（支持 @./图片 行内引用或 -r 参数）
-whai "@./hero.png 将背景替换为清晨雪山露台，保留主体"
-whai -r ./hero.png -o ./hero_edit.png "换成极简白底影棚光"
+# 多图融合与局部重绘（支持多 @file、多 -r 或 --mask）
+whai "@./person.png @./street.jpg 将人物自然融入赛博街景"
+whai -r ./person.png -r ./street.jpg -o ./fusion.png "电影感海报合成"
+whai -r ./hero.png --mask ./mask.png -o ./inpaint.png "将蒙版区域替换为红色霓虹招牌"
 
 # 仅归档到作品库、不在当前目录生成副本
 whai --no-local "测试提示词"
@@ -173,7 +178,7 @@ whai mcp uninstall
 | 工具名 | 能力说明 |
 | --- | --- |
 | `list_image_models` | 查询允许 AI 调用的来源、模型、协议及能力声明（参考图、透明背景、负向提示词、Seed 等） |
-| `generate_image` | 文生图 / 参考图编辑，自动入库并支持 `output_path` 复制与 512px 缩略图预览回传 |
+| `generate_image` | 文生图、多图参考融合（`reference_images`）与局部重绘（`mask_image`），支持阶段进度心跳、取消、`output_path` 复制与缩略图预览 |
 | `edit_local_image` | 离线本地图片处理（格式转换 / 缩放 / 压缩 / 裁切 / 旋转，零费用） |
 | `search_gallery` | 按关键词、状态、来源（`desktop` / `cli` / `mcp`）检索共享作品库 |
 | `list_prompt_templates` | 读取已保存的提示词与风格模板 |

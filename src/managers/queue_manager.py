@@ -178,8 +178,18 @@ class QueueManager:
                 return
 
             task.platform_id = adapter_id(config.interface_type)
-            if task.reference_image_path and not task.reference_image_path.startswith(("http://", "https://")):
-                task.reference_image_path = await asyncio.to_thread(retain_reference, task.reference_image_path)
+            raw_refs = task.get_reference_paths()
+            if raw_refs:
+                retained_refs = [
+                    (await asyncio.to_thread(retain_reference, item))
+                    if not item.startswith(("http://", "https://"))
+                    else item
+                    for item in raw_refs
+                ]
+                task.reference_image_paths = retained_refs
+                task.reference_image_path = retained_refs[0]
+            if task.mask_image_path and not task.mask_image_path.startswith(("http://", "https://")):
+                task.mask_image_path = await asyncio.to_thread(retain_reference, task.mask_image_path)
             adapter = get_adapter(task.platform_id)
             if not adapter:
                 await self._fail_task(task, f"未找到平台适配器: {task.platform_id}")
@@ -360,8 +370,13 @@ class QueueManager:
             response_summary = None
         params = dict(task.params or {})
         params.pop("_diagnostic", None)
-        if task.reference_image_path:
-            params["reference_image_path"] = task.reference_image_path
+        refs = task.get_reference_paths()
+        if refs:
+            params["reference_image_path"] = refs[0]
+            if len(refs) > 1:
+                params["reference_image_paths"] = refs
+        if task.mask_image_path:
+            params["mask_image_path"] = task.mask_image_path
         try:
             await db.save_generation_history(
                 {

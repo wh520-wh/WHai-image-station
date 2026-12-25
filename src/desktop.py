@@ -10,14 +10,26 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import Property, QAbstractListModel, QModelIndex, QObject, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import (
+    Property,
+    QAbstractListModel,
+    QBuffer,
+    QIODevice,
+    QModelIndex,
+    QObject,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QImage
 from PySide6.QtWidgets import QFileDialog
 
 from src.config import constants, encryption
 from src.config.database import Database
 from src.config.event_loop import schedule_async
-from src.config.generation import generation_options
+from src.config.generation import MAX_REFERENCE_IMAGES, generation_options
 from src.config.providers import (
     INTERFACE_LABELS,
     PROVIDER_PRESETS,
@@ -176,6 +188,11 @@ class StudioBridge(QObject):
             "storageMessage": "",
             "sourceId": "",
             "modelId": "",
+            "sourceName": "",
+            "modelDisplayName": "",
+            "sourceConfigured": False,
+            "sourceHealth": "unverified",
+            "sourceLastError": "",
             "caps": model_capabilities("openai_images", "gpt-image-2"),
             "draft": {
                 "prompt": "",
@@ -187,6 +204,10 @@ class StudioBridge(QObject):
                 "output_format": "png",
                 "transparent": False,
                 "reference": "",
+                "references": [],
+                "referenceUrls": [],
+                "mask": "",
+                "maskUrl": "",
             },
             "presets": [
                 {"id": key, **{k: v for k, v in value.items() if k != "models"}}
@@ -353,7 +374,12 @@ class StudioBridge(QObject):
         models = [m for m in self._models if m["source_id"] == source_id and m["is_active"]]
         self.update(sourceId=source_id, activeModels=models)
         source = next((s for s in self._sources if s["id"] == source_id), {})
-        self.update(sourceConfigured=is_source_configured(source) if source else False)
+        self.update(
+            sourceName=source.get("name", "") if source else "",
+            sourceConfigured=is_source_configured(source) if source else False,
+            sourceHealth=(source.get("health_status") or "unverified") if source else "unverified",
+            sourceLastError=(source.get("last_error") or "") if source else "",
+        )
         self.selectModel(self._state["modelId"])
 
     @Slot()
@@ -388,15 +414,48 @@ class StudioBridge(QObject):
             draft["n"] = caps["counts"][0]
         else:
             draft["n"] = count
-        self.update(modelId=model["id"] if model else "", caps=caps, draft=draft)
+        self.update(
+            modelId=model["id"] if model else "",
+            modelDisplayName=model["display_name"] if model else "",
+            caps=caps,
+            draft=draft,
+        )
+
+    def _sync_draft_media(self, draft: dict) -> dict:
+        refs = [str(p).strip() for p in (draft.get("references") or []) if str(p or "").strip()]
+        seen: set[str] = set()
+        deduped: list[str] = []
+        for p in refs:
+            if p not in seen:
+                seen.add(p)
+                deduped.append(p)
+        deduped = deduped[:MAX_REFERENCE_IMAGES]
+        draft["references"] = deduped
+        draft["reference"] = deduped[0] if deduped else ""
+        draft["referenceUrls"] = [file_url(p) if not p.startswith(("http://", "https://")) else p for p in deduped]
+        mask = str(draft.get("mask") or "").strip() if deduped else ""
+        draft["mask"] = mask
+        draft["maskUrl"] = (file_url(mask) if not mask.startswith(("http://", "https://")) else mask) if mask else ""
+        return draft
 
     @Slot(str, "QVariant")
     def setDraft(self, key, value):
-        if key == "reference":
+        if key in ("reference", "references"):
             self._reference_revision += 1
         if key in self._state["draft"]:
             draft = dict(self._state["draft"])
-            draft[key] = value
+            if key == "reference":
+                cleaned = str(value or "").strip()
+                draft["references"] = [cleaned] if cleaned else []
+                self._sync_draft_media(draft)
+            elif key == "references":
+                draft["references"] = list(value) if isinstance(value, (list, tuple)) else []
+                self._sync_draft_media(draft)
+            elif key == "mask":
+                draft["mask"] = str(value or "").strip()
+                self._sync_draft_media(draft)
+            else:
+                draft[key] = value
             self.update(draft=draft)
 
     def task_from_draft(self, prompt=None, require_key=True):
@@ -564,27 +623,62 @@ class StudioBridge(QObject):
         if self._state["preview"]:
             self.viewRecord(dict(self._state["preview"], selected_image_index=self._state["previewImageIndex"]))
 
-    @Slot(str)
-    def useImageAsReference(self, path):
+    def _append_reference_paths(self, paths: list[str], *, navigate_to_create: bool = False):
         if self._state["storageBusy"]:
             return
         if not self._state["caps"]["reference"]:
             self.message.emit("当前模型不支持参考图，请先选择支持参考图的模型。", True)
-        elif not Path(path).is_file():
+            return
+        cleaned: list[str] = []
+        for raw in paths:
+            s = str(raw or "").strip()
+            if not s:
+                continue
+            if s.startswith("file://"):
+                s = QUrl(s).toLocalFile()
+            if Path(s).is_file():
+                cleaned.append(s)
+        if not cleaned:
             self.message.emit("图片文件不存在，请重新选择。", True)
-        else:
-            self._reference_revision += 1
-            revision = self._reference_revision
+            return
+        existing = list(self._state["draft"].get("references") or [])
+        remaining = max(0, MAX_REFERENCE_IMAGES - len(existing))
+        if remaining <= 0:
+            self.message.emit(f"最多可挂载 {MAX_REFERENCE_IMAGES} 张参考图，请先移除部分图片。", True)
+            return
+        to_add = cleaned[:remaining]
+        self._reference_revision += 1
+        revision = self._reference_revision
 
-            async def retain():
-                retained = await asyncio.to_thread(image_assets.retain_reference, path)
-                if revision != self._reference_revision or not self._state["caps"]["reference"]:
-                    return
-                self.setDraft("reference", retained)
+        async def retain():
+            retained_list = [await asyncio.to_thread(image_assets.retain_reference, p) for p in to_add]
+            if revision != self._reference_revision or not self._state["caps"]["reference"]:
+                return
+            draft = dict(self._state["draft"])
+            merged = list(draft.get("references") or [])
+            added = 0
+            for item in retained_list:
+                if item not in merged and len(merged) < MAX_REFERENCE_IMAGES:
+                    merged.append(item)
+                    added += 1
+            draft["references"] = merged
+            self._sync_draft_media(draft)
+            self.update(draft=draft)
+            if navigate_to_create:
                 self.navigate.emit("create")
-                self.message.emit("已作为参考图，可修改提示词继续创作。", False)
+            if added:
+                msg = (
+                    f"已添加 {added} 张参考图（共 {len(merged)} 张），可支持多图融合或涂抹蒙版。"
+                    if len(merged) > 1
+                    else "已作为参考图，可修改提示词继续创作。"
+                )
+                self.message.emit(msg, False)
 
-            self._reference_task = self.launch(retain())
+        self._reference_task = self.launch(retain())
+
+    @Slot(str)
+    def useImageAsReference(self, path):
+        self._append_reference_paths([path], navigate_to_create=True)
 
     def _drain_events(self):
         events = self.queue.drain_status_events()
@@ -605,11 +699,130 @@ class StudioBridge(QObject):
         if self.chains and self.chains.drain_status_events():
             self.refresh_chains()
 
+    @Slot("QVariantList")
+    def addReferenceFiles(self, paths):
+        self._append_reference_paths([str(p) for p in (paths or [])], navigate_to_create=False)
+
     @Slot()
     def chooseReference(self):
-        path, _ = QFileDialog.getOpenFileName(None, "选择参考图", "", "图片 (*.png *.jpg *.jpeg *.webp)")
-        if path:
-            self.useImageAsReference(path)
+        paths, _ = QFileDialog.getOpenFileNames(None, "选择参考图（可多选）", "", "图片 (*.png *.jpg *.jpeg *.webp)")
+        if paths:
+            self._append_reference_paths(paths, navigate_to_create=False)
+
+    @Slot()
+    def pasteReferenceFromClipboard(self):
+        if self._state["storageBusy"]:
+            return
+        if not self._state["caps"]["reference"]:
+            self.message.emit("当前模型不支持参考图，请先选择支持参考图的模型。", True)
+            return
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is None:
+            return
+        img: QImage = clipboard.image()
+        if img.isNull():
+            mime = clipboard.mimeData()
+            if mime and mime.hasUrls():
+                local_paths = [u.toLocalFile() for u in mime.urls() if u.isLocalFile()]
+                if local_paths:
+                    self._append_reference_paths(local_paths, navigate_to_create=False)
+                    return
+            self.message.emit("剪贴板中没有图片，请先截图或复制图片后再粘贴。", True)
+            return
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        img.save(buf, b"PNG")
+        png_bytes = bytes(buf.data().data())
+        buf.close()
+
+        async def save_clip():
+            saved_path, _ = await asyncio.to_thread(image_assets.store_reference, png_bytes)
+            draft = dict(self._state["draft"])
+            merged = list(draft.get("references") or [])
+            if len(merged) >= MAX_REFERENCE_IMAGES:
+                raise ValueError(f"最多可挂载 {MAX_REFERENCE_IMAGES} 张参考图。")
+            if saved_path not in merged:
+                merged.append(saved_path)
+            draft["references"] = merged
+            self._sync_draft_media(draft)
+            self.update(draft=draft)
+
+        self.launch(save_clip(), lambda _: self.message.emit("已从剪贴板粘贴参考图。", False))
+
+    @Slot(int)
+    def removeReferenceAt(self, index):
+        self._reference_revision += 1
+        draft = dict(self._state["draft"])
+        refs = list(draft.get("references") or [])
+        if 0 <= index < len(refs):
+            refs.pop(index)
+            draft["references"] = refs
+            self._sync_draft_media(draft)
+            self.update(draft=draft)
+
+    @Slot(int)
+    def moveReferenceToFront(self, index):
+        draft = dict(self._state["draft"])
+        refs = list(draft.get("references") or [])
+        if 1 <= index < len(refs):
+            item = refs.pop(index)
+            refs.insert(0, item)
+            draft["references"] = refs
+            self._sync_draft_media(draft)
+            self.update(draft=draft)
+            self.message.emit("已设为首图（局部重绘底图）。", False)
+
+    @Slot()
+    def clearReferences(self):
+        self._reference_revision += 1
+        draft = dict(self._state["draft"])
+        draft["references"] = []
+        draft["mask"] = ""
+        self._sync_draft_media(draft)
+        self.update(draft=draft)
+
+    @Slot()
+    def chooseMask(self):
+        if not self._state["draft"].get("references"):
+            self.message.emit("请先添加至少一张参考图，再设置局部重绘蒙版。", True)
+            return
+        path, _ = QFileDialog.getOpenFileName(None, "选择蒙版图片（透明区为重绘区域）", "", "图片 (*.png *.jpg *.jpeg *.webp)")
+        if not path:
+            return
+
+        async def retain_mask():
+            saved = await asyncio.to_thread(image_assets.retain_reference, path)
+            draft = dict(self._state["draft"])
+            draft["mask"] = saved
+            self._sync_draft_media(draft)
+            self.update(draft=draft)
+
+        self.launch(retain_mask(), lambda _: self.message.emit("已加载局部重绘蒙版。", False))
+
+    @Slot("QVariantList")
+    def savePaintedMask(self, strokes):
+        refs = list(self._state["draft"].get("references") or [])
+        if not refs:
+            self.message.emit("请先添加参考图后再绘制蒙版。", True)
+            return
+        base_path = refs[0]
+        parsed_strokes = list(strokes or [])
+
+        async def render():
+            saved = await asyncio.to_thread(image_assets.render_mask_from_strokes, base_path, parsed_strokes)
+            draft = dict(self._state["draft"])
+            draft["mask"] = saved
+            self._sync_draft_media(draft)
+            self.update(draft=draft)
+
+        self.launch(render(), lambda _: self.message.emit("局部重绘蒙版已保存。", False))
+
+    @Slot()
+    def clearMask(self):
+        draft = dict(self._state["draft"])
+        draft["mask"] = ""
+        self._sync_draft_media(draft)
+        self.update(draft=draft)
 
     @Slot(str)
     def addPreset(self, preset_id):
@@ -727,6 +940,14 @@ class StudioBridge(QObject):
             if not name.strip() or not draft["prompt"].strip():
                 raise ValueError("模板需要名称和提示词，请先在创作页填写画面。")
             task = self.task_from_draft(require_key=False)
+            extra_media: dict = {}
+            refs = task.get_reference_paths()
+            if refs:
+                extra_media["reference_image_path"] = refs[0]
+                if len(refs) > 1:
+                    extra_media["reference_image_paths"] = refs
+            if task.mask_image_path:
+                extra_media["mask_image_path"] = task.mask_image_path
             await PromptManager(self.db).save_template(
                 {
                     "name": name.strip(),
@@ -735,9 +956,7 @@ class StudioBridge(QObject):
                     "category": category,
                     "source_id": self._state["sourceId"],
                     "model_config_id": self._state["modelId"],
-                    "params": dict(task.params, reference_image_path=task.reference_image_path)
-                    if task.reference_image_path
-                    else task.params,
+                    "params": {**task.params, **extra_media},
                 }
             )
             await self.reload_prompts()
@@ -763,16 +982,29 @@ class StudioBridge(QObject):
             negative_prompt=template.get("negative_prompt") or "",
             seed="",
             reference="",
+            references=[],
+            referenceUrls=[],
+            mask="",
+            maskUrl="",
             transparent=False,
             output_format="png",
         )
         params = template.get("params") or {}
         for key in draft:
-            if key in params and key not in ("prompt", "negative_prompt", "reference"):
+            if key in params and key not in ("prompt", "negative_prompt", "reference", "references", "referenceUrls", "mask", "maskUrl"):
                 draft[key] = params[key]
         if params.get("background") == "transparent":
             draft["transparent"] = True
-        draft["reference"] = template.get("reference_image_path") or params.get("reference_image_path") or ""
+        restored_refs: list[str] = []
+        for raw_list in (template.get("reference_image_paths"), params.get("reference_image_paths")):
+            if isinstance(raw_list, (list, tuple)):
+                restored_refs.extend(str(p).strip() for p in raw_list if str(p or "").strip())
+        single_ref = template.get("reference_image_path") or params.get("reference_image_path") or ""
+        if single_ref and single_ref not in restored_refs:
+            restored_refs.insert(0, str(single_ref))
+        draft["references"] = restored_refs
+        draft["mask"] = str(template.get("mask_image_path") or params.get("mask_image_path") or "").strip()
+        self._sync_draft_media(draft)
         self.update(draft=draft)
         self.selectModel(self._state["modelId"])
         self.navigate.emit("create")

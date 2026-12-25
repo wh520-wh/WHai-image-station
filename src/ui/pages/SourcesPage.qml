@@ -533,6 +533,30 @@ Item {
                             Layout.fillWidth: true
                         }
                         Rectangle {
+                            visible: !!page.editing.health_status
+                            radius: 6
+                            color: (page.editing.health_status === "auth_failed" || page.editing.health_status === "endpoint_error")
+                                   ? Theme.subtle
+                                   : page.editing.health_status === "healthy" ? Theme.accentWash : Theme.subtle
+                            border.color: (page.editing.health_status === "auth_failed" || page.editing.health_status === "endpoint_error")
+                                          ? Theme.danger : "transparent"
+                            implicitWidth: healthTag.implicitWidth + 14
+                            implicitHeight: 24
+                            Caption {
+                                id: healthTag
+                                anchors.centerIn: parent
+                                text: page.editing.health_status === "healthy" ? "已验证可用"
+                                      : page.editing.health_status === "auth_failed" ? "密钥异常"
+                                      : page.editing.health_status === "endpoint_error" ? "地址异常"
+                                      : "待验证"
+                                color: (page.editing.health_status === "auth_failed" || page.editing.health_status === "endpoint_error")
+                                       ? Theme.danger
+                                       : page.editing.health_status === "healthy" ? Theme.accent : Theme.muted
+                                font.pixelSize: 11
+                                font.weight: Font.DemiBold
+                            }
+                        }
+                        Rectangle {
                             visible: page.dirty
                             radius: 6
                             color: Theme.accentWash
@@ -546,6 +570,12 @@ Item {
                                 font.pixelSize: 11
                                 font.weight: Font.DemiBold
                             }
+                        }
+                        MButton {
+                            text: s.discoveryBusy ? "测试中…" : "测试连通性"
+                            implicitHeight: 34
+                            enabled: !s.discoveryBusy && !!page.selectedId
+                            onClicked: studio.testSourceConnection(page.editing, keyField.text)
                         }
                         MButton {
                             id: moreBtn
@@ -575,6 +605,27 @@ Item {
                             x: 22
                             spacing: 14
                             Item { height: 6 }
+
+                            Rectangle {
+                                visible: !!page.editing.last_error && (page.editing.health_status === "auth_failed" || page.editing.health_status === "endpoint_error")
+                                Layout.fillWidth: true
+                                implicitHeight: errBannerRow.implicitHeight + 16
+                                radius: 10
+                                color: Theme.subtle
+                                border.color: Theme.danger
+                                RowLayout {
+                                    id: errBannerRow
+                                    anchors.fill: parent
+                                    anchors.margins: 8
+                                    spacing: 8
+                                    Caption {
+                                        text: "最近检测异常：" + (page.editing.last_error || "")
+                                        color: Theme.danger
+                                        wrapMode: Text.WordWrap
+                                        Layout.fillWidth: true
+                                    }
+                                }
+                            }
 
                             RowLayout {
                                 Layout.fillWidth: true

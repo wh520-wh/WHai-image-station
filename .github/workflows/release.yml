@@ -1,0 +1,89 @@
+name: Release
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and attach assets to (e.g. v2.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release-windows:
+    name: Build & Publish Windows Portable Bundle
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      QT_QPA_PLATFORM: offscreen
+      QT_QUICK_BACKEND: software
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Resolve release tag
+        run: |
+          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.tag }}' } else { '${{ github.ref_name }}' }
+          if (-not $tag) { throw 'Release tag could not be resolved.' }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Building release for tag: $tag"
+      - name: Install dependencies
+        run: python -m pip install -e ".[desktop,dev,build]"
+      - name: Lint, typecheck, and run offline tests
+        run: |
+          $py = (python -c "import sys; print(sys.executable)").Trim()
+          & $py -m ruff check src build.py tools
+          & $py -m pyright --pythonpath $py src
+          & $py -m pytest -q
+      - name: Build portable Windows dual-exe bundle
+        run: python build.py
+      - name: Smoke test packaged desktop & CLI executables
+        run: |
+          $checkDirectory = Join-Path $env:RUNNER_TEMP 'whai-release-smoke'
+          $executable = (Resolve-Path 'dist/WHai-image-station/WHai-image-station.exe').Path
+          $process = Start-Process -FilePath $executable -ArgumentList ('"--smoke-test={0}"' -f $checkDirectory) -PassThru -WindowStyle Hidden
+          if (-not $process.WaitForExit(30000)) {
+            Stop-Process -Id $process.Id
+            throw 'Packaged application timed out during release smoke test.'
+          }
+          if ($process.ExitCode -ne 0) {
+            throw "Packaged application failed release smoke test with code $($process.ExitCode)."
+          }
+          $cliExecutable = (Resolve-Path 'dist/WHai-image-station/whai.exe').Path
+          & $cliExecutable --json --db (Join-Path $checkDirectory 'cli-smoke.db') mcp doctor
+          if ($LASTEXITCODE -ne 0) {
+            throw "Packaged whai.exe mcp doctor failed with code $LASTEXITCODE."
+          }
+      - name: Package portable ZIP and SHA256 checksum
+        run: |
+          $zipName = "WHai-image-station-$($env:RELEASE_TAG)-win-x64.zip"
+          $zipPath = Join-Path 'dist' $zipName
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path 'dist/WHai-image-station' -DestinationPath $zipPath -CompressionLevel Optimal
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumPath = Join-Path 'dist' "WHai-image-station-$($env:RELEASE_TAG)-win-x64.sha256"
+          "$hash  $zipName" | Set-Content -Path $sumPath -Encoding ascii
+          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SUM_PATH=$sumPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Get-Item $zipPath, $sumPath | Select-Object Name, Length
+      - name: Create or update GitHub Release and upload assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $env:ZIP_PATH $env:SUM_PATH --clobber
+          } else {
+            gh release create $tag $env:ZIP_PATH $env:SUM_PATH `
+              --title "WHai Image Station $tag" `
+              --generate-notes
+          }

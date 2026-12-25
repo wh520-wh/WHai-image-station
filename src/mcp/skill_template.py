@@ -39,7 +39,7 @@ description: >-
 - **优先选用返回的 `recommended` 节点或 `health_status = "healthy"` 的模型**；
 - **不要盲目轮询试错**：若节点已标记 `auth_failed`（401/403 密钥错误）或 `endpoint_error`（404/不可达），除非用户明确要求重试，否则不要选用；若当前没有任何健康/待验证节点，立即停止并告知用户具体哪个节点需要更新密钥或运行 `whai node test`；
 - 需要 **透明底 PNG/WebP 图标/贴纸**：优先选择 `capabilities.format = true` 的模型（如 GPT Image 系列）；
-- 需要 **参考图编辑 / 风格迁移 / 角色一致性**：优先选择 `capabilities.reference = true` 的模型（查看 `reference_transport`）；
+- 需要 **参考图编辑 / 多图融合 / 局部重绘 / 角色一致性**：优先选择 `capabilities.reference = true` 的模型（查看 `reference_transport`）；`generate_image` 支持 `reference_images`（最多 8 张多图融合）以及可选 `mask_image`（透明区域表示需要重绘的区域）；
 - 需要 **零 API 成本本地跑图**：优先选择 `interface_type = "comfyui"` 的本地 ComfyUI 节点；
 - 只需要 **格式转换 / 缩放 / 压缩 / 裁切 / 旋转**：直接调用零成本离线工具 `edit_local_image`（或 `whai edit`），不要浪费付费生图调用。
 
@@ -64,7 +64,7 @@ description: >-
 | Tool | 用途 |
 | --- | --- |
 | `list_image_models` | 查看已配置的节点、模型、默认参数及能力（参考图/透明底/画幅/ComfyUI） |
-| `generate_image` | 文生图与参考图编辑（支持 `output_path` 落盘到项目，自动入作品库并返回缩略图预览） |
+| `generate_image` | 文生图、多图参考融合（`reference_images`）与局部重绘（`mask_image`），支持 `output_path` 落盘、进度心跳与取消 |
 | `edit_local_image` | 离线本地修图：`convert` / `resize` / `compress` / `crop` / `rotate`（零费用） |
 | `search_gallery` | 检索桌面端/CLI/MCP 全部历史作品与参数，方便复用旧图或继续迭代 |
 | `list_prompt_templates` | 读取用户保存的提示词与画风模板 |
@@ -78,8 +78,9 @@ whai models --configured-only --json
 # 生成图片并同步复制到项目目录
 whai gen "极简扁平科技风应用图标，纯白背景" --size 1024x1024 -n 1 -o ./assets/icon.png --json
 
-# 参考图编辑 / 图生图
-whai gen "将主体风格改为暖色调水彩插画" -r ./assets/icon.png -o ./assets/icon_watercolor.png --json
+# 多图融合与局部重绘（Mask）
+whai gen "将图1人物融入图2赛博街景" -r ./person.png -r ./street.jpg -o ./fusion.png --json
+whai gen "将蒙版区域替换为红色霓虹招牌" -r ./street.jpg --mask ./mask.png -o ./inpaint.png --json
 
 # 离线本地缩放与转 WebP（零 API 费用）
 whai edit ./assets/icon.png --op resize --edge 512 --format WEBP -o ./assets/icon_512.webp --json

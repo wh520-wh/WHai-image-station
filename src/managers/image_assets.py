@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TypedDict
 from uuid import uuid4
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 
 from src.config import constants
 from src.config.utils import get_thumbnail_path
@@ -136,6 +136,60 @@ def store_reference(data: bytes) -> tuple[str, bool]:
 def retain_reference(path: str) -> str:
     data, image_format = read_image_data(path)
     return _store_reference(data, image_format)[0]
+
+
+def ensure_mask_png_bytes(data: bytes) -> bytes:
+    """Normalize a mask image to RGBA PNG (transparent pixels mark regions to edit)."""
+    with Image.open(io.BytesIO(data)) as original:
+        _check_image(original)
+        if original.format == "PNG" and _has_alpha(original):
+            return data
+        img = ImageOps.exif_transpose(original).convert("RGBA")
+        buf = io.BytesIO()
+        img.save(buf, "PNG", optimize=True)
+        return buf.getvalue()
+
+
+def render_mask_from_strokes(base_image_path: str, strokes: list[dict]) -> str:
+    """Render normalized brush strokes into an RGBA PNG mask matching `base_image_path` dimensions.
+
+    Standard OpenAI/GPT-Image inpainting mask semantics:
+    - Opaque pixels (alpha=255): preserved untouched
+    - Transparent pixels (alpha=0): painted regions to regenerate
+    """
+    if not strokes:
+        raise ValueError("请先在图片上涂抹需要局部重绘的区域。")
+    with Image.open(base_image_path) as base:
+        _check_image(base)
+        oriented = ImageOps.exif_transpose(base)
+        width, height = oriented.size
+    mask = Image.new("RGBA", (width, height), (255, 255, 255, 255))
+    draw = ImageDraw.Draw(mask)
+    short_edge = max(1, min(width, height))
+    for stroke in strokes:
+        points = stroke.get("points") or []
+        if not points:
+            continue
+        is_eraser = bool(stroke.get("erase", False))
+        fill = (255, 255, 255, 255) if is_eraser else (0, 0, 0, 0)
+        radius = max(1, round(float(stroke.get("radius", 0.04)) * short_edge))
+        pixel_points = [
+            (
+                max(0, min(width - 1, round(float(pt[0]) * width))),
+                max(0, min(height - 1, round(float(pt[1]) * height))),
+            )
+            for pt in points
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2
+        ]
+        if not pixel_points:
+            continue
+        for x, y in pixel_points:
+            draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=fill)
+        if len(pixel_points) > 1:
+            draw.line(pixel_points, fill=fill, width=radius * 2, joint="curve")
+    buf = io.BytesIO()
+    mask.save(buf, "PNG", optimize=True)
+    return _store_reference(buf.getvalue(), "PNG")[0]
 
 
 def _flatten_to_rgb(image):

@@ -392,6 +392,8 @@ async def generate_image(
     seed: int | None = None,
     negative_prompt: str = "",
     reference_image: str = "",
+    reference_images: list[str] | None = None,
+    mask_image: str = "",
     output_format: str = "png",
     transparent: bool = False,
     extra_body: dict[str, Any] | None = None,
@@ -409,7 +411,7 @@ async def generate_image(
     _validate_output_path(output_path)
 
     await _enforce_optional_limits(db, n=n, origin=origin, max_n=max_n)
-    await _emit_progress(progress_callback, 1, 5, "解析来源与模型配置")
+    await _emit_progress(progress_callback, 1.0, 5.0, "预检来源与模型配置")
     chosen_source, chosen_model, config = await resolve_target(
         db,
         source=source,
@@ -424,6 +426,11 @@ async def generate_image(
     saved_quality = chosen_model.get("default_quality") or ""
     if saved_quality and saved_quality not in caps["qualities"]:
         saved_quality = ""
+    merged_refs: list[str] = []
+    for item in (*(reference_images or []), reference_image):
+        cleaned = str(item or "").strip()
+        if cleaned and cleaned not in merged_refs:
+            merged_refs.append(cleaned)
     draft = {
         "prompt": text,
         "negative_prompt": negative_prompt,
@@ -431,7 +438,9 @@ async def generate_image(
         "quality": quality or saved_quality or caps["qualities"][0],
         "n": n,
         "seed": seed,
-        "reference": reference_image,
+        "reference": merged_refs[0] if merged_refs else "",
+        "references": merged_refs,
+        "mask": mask_image,
         "output_format": output_format,
         "transparent": transparent,
         "extra_body": extra_body or {},
@@ -444,9 +453,17 @@ async def generate_image(
         strict_reference=True,
     )
 
-    ref_path = validated["reference_image_path"]
-    if ref_path and not is_http_url(ref_path):
-        ref_path = await asyncio.to_thread(image_assets.retain_reference, ref_path)
+    retained_refs: list[str] = []
+    for ref_item in validated["reference_image_paths"]:
+        if not is_http_url(ref_item):
+            retained_refs.append(await asyncio.to_thread(image_assets.retain_reference, ref_item))
+        else:
+            retained_refs.append(ref_item)
+    ref_path = retained_refs[0] if retained_refs else None
+
+    mask_path = validated["mask_image_path"]
+    if mask_path and not is_http_url(mask_path):
+        mask_path = await asyncio.to_thread(image_assets.retain_reference, mask_path)
 
     task = GenerationTask(
         platform_id=config.id,
@@ -456,9 +473,12 @@ async def generate_image(
         negative_prompt=validated["negative_prompt"],
         params=validated["params"],
         reference_image_path=ref_path,
+        reference_image_paths=retained_refs,
+        mask_image_path=mask_path,
         origin=origin,
         status="GENERATING",
         started_at=datetime.now(),
+        _progress_callback=progress_callback,
     )
 
     if not ADAPTER_REGISTRY:
@@ -466,6 +486,14 @@ async def generate_image(
     adapter = get_adapter(task.platform_id)
     if not adapter:
         raise ValueError(f"未找到平台适配器: {task.platform_id}")
+
+    ref_meta_params: dict[str, Any] = {}
+    if ref_path:
+        ref_meta_params["reference_image_path"] = ref_path
+    if len(retained_refs) > 1:
+        ref_meta_params["reference_image_paths"] = retained_refs
+    if mask_path:
+        ref_meta_params["mask_image_path"] = mask_path
 
     # Persist in-progress record so desktop & status queries can observe it immediately.
     await db.save_generation_history(
@@ -476,16 +504,43 @@ async def generate_image(
             "model_config_id": task.model_config_id,
             "prompt": task.prompt,
             "negative_prompt": task.negative_prompt,
-            "params": {**task.params, **({"reference_image_path": ref_path} if ref_path else {})},
+            "params": {**task.params, **ref_meta_params},
             "status": "GENERATING",
             "origin": origin,
             "created_at": task.created_at.isoformat(),
         }
     )
 
-    await _emit_progress(progress_callback, 2, 5, f"正在调用 {config.source_name} / {config.model_display_name}")
+    await _emit_progress(progress_callback, 2.0, 5.0, f"正在调用 {config.source_name} / {config.model_display_name}")
     started = time.perf_counter()
-    result = await adapter.generate(task, config)
+    try:
+        result = await adapter.generate(task, config)
+    except asyncio.CancelledError:
+        task.completed_at = datetime.now()
+        task.status = "CANCELLED"
+        task.error = "任务已被调用方取消。"
+        try:
+            await asyncio.shield(
+                db.save_generation_history(
+                    {
+                        "task_id": str(task.id),
+                        "platform_id": task.platform_id,
+                        "source_id": task.source_id,
+                        "model_config_id": task.model_config_id,
+                        "prompt": task.prompt,
+                        "negative_prompt": task.negative_prompt,
+                        "params": {**task.params, **ref_meta_params},
+                        "status": "CANCELLED",
+                        "error": task.error,
+                        "origin": origin,
+                        "created_at": task.created_at.isoformat(),
+                        "completed_at": task.completed_at.isoformat(),
+                    }
+                )
+            )
+        except Exception:
+            pass
+        raise
     duration_ms = int((time.perf_counter() - started) * 1000)
     task.completed_at = datetime.now()
 
@@ -517,9 +572,7 @@ async def generate_image(
         if classified is not None:
             await db.update_source_health(chosen_source["id"], classified[0], classified[1])
 
-    saved_params = dict(task.params)
-    if ref_path:
-        saved_params["reference_image_path"] = ref_path
+    saved_params = {**task.params, **ref_meta_params}
     await db.save_generation_history(
         {
             "task_id": str(task.id),
@@ -547,13 +600,13 @@ async def generate_image(
     output_paths = list(gallery_paths)
     copy_warning = None
     if result.success and output_path:
-        await _emit_progress(progress_callback, 4, 5, "保存图片到目标路径")
+        await _emit_progress(progress_callback, 4.5, 5.0, "保存图片到目标路径")
         try:
             output_paths = await asyncio.to_thread(_copy_to_output_paths, gallery_paths, output_path)
         except OSError as exc:
             copy_warning = f"图片已生成并保存到作品库，但复制到目标路径失败：{exc}"
 
-    await _emit_progress(progress_callback, 5, 5, "已完成" if result.success else "生成失败")
+    await _emit_progress(progress_callback, 5.0, 5.0, "已完成" if result.success else "生成失败")
     return {
         "success": result.success and copy_warning is None,
         "task_id": str(task.id),
@@ -567,6 +620,8 @@ async def generate_image(
         "size": task.params.get("size"),
         "quality": task.params.get("quality"),
         "count": len(gallery_paths),
+        "reference_count": len(retained_refs),
+        "has_mask": bool(mask_path),
         "gallery_paths": gallery_paths,
         "output_paths": output_paths,
         "duration_ms": duration_ms,

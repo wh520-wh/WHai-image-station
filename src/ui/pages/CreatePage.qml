@@ -23,10 +23,17 @@ Item {
                 CANCELLED: "已取消"
             })[status] || "等待创作";
     }
+    readonly property var draftRefs: s.draft.references || []
+    readonly property var draftRefUrls: s.draft.referenceUrls || []
+    readonly property bool sourceNeedsAttention: !s.sourceConfigured || s.sourceHealth === "auth_failed" || s.sourceHealth === "endpoint_error"
     Shortcut {
         sequence: "Ctrl+Return"
-        enabled: page.visible && !templateDialog.visible && !(page.shell && page.shell.modalOpen)
+        enabled: page.visible && !templateDialog.visible && !maskDialog.visible && !(page.shell && page.shell.modalOpen)
         onActivated: studio.generate()
+    }
+    MaskEditorDialog {
+        id: maskDialog
+        onMaskSaved: strokes => studio.savePaintedMask(strokes)
     }
     RowLayout {
         anchors.fill: parent
@@ -104,18 +111,47 @@ Item {
                         Caption {
                             text: s.draft.prompt.length + " 字"
                         }
-                    }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        visible: !s.sourceConfigured
-                        Caption {
-                            text: "这个来源还没有配置密钥。"
-                            Layout.fillWidth: true
-                        }
                         MButton {
-                            text: "去配置"
+                            visible: s.draft.prompt.length > 0
+                            text: "清空"
                             quiet: true
-                            onClicked: studio.configureSource()
+                            implicitHeight: 26
+                            onClicked: studio.setDraft("prompt", "")
+                        }
+                    }
+                    Rectangle {
+                        Layout.fillWidth: true
+                        visible: page.sourceNeedsAttention
+                        implicitHeight: Math.max(40, healthWarnRow.implicitHeight + 14)
+                        radius: 10
+                        color: Theme.subtle
+                        border.color: Theme.danger
+                        RowLayout {
+                            id: healthWarnRow
+                            anchors.fill: parent
+                            anchors.leftMargin: 12
+                            anchors.rightMargin: 8
+                            anchors.topMargin: 6
+                            anchors.bottomMargin: 6
+                            spacing: 8
+                            Caption {
+                                text: !s.sourceConfigured
+                                      ? "当前来源尚未配置有效密钥或真实地址。"
+                                      : s.sourceHealth === "auth_failed"
+                                      ? "当前来源密钥鉴权失败（401/403），建议先检查或更新密钥。"
+                                      : "当前来源接口地址异常（404/不可达），建议先测试连通性。"
+                                color: Theme.danger
+                                wrapMode: Text.WordWrap
+                                Layout.fillWidth: true
+                                Layout.alignment: Qt.AlignVCenter
+                            }
+                            MButton {
+                                text: "去修复"
+                                quiet: true
+                                implicitHeight: 28
+                                Layout.alignment: Qt.AlignVCenter
+                                onClicked: studio.configureSource()
+                            }
                         }
                     }
                     ScrollView {
@@ -182,44 +218,209 @@ Item {
                         }
                     }
                     Rectangle {
+                        id: refDropCard
                         visible: s.caps.reference
                         Layout.fillWidth: true
-                        implicitHeight: referenceRow.implicitHeight + 22
-                        color: Theme.subtle
-                        radius: 10
-                        RowLayout {
-                            id: referenceRow
+                        implicitHeight: referenceCol.implicitHeight + 22
+                        color: refDropArea.containsDrag ? Theme.accentWash : Theme.subtle
+                        radius: 12
+                        border.color: refDropArea.containsDrag ? Theme.accent : Theme.border
+                        border.width: refDropArea.containsDrag ? 2 : 1
+                        DropArea {
+                            id: refDropArea
+                            anchors.fill: parent
+                            keys: ["text/uri-list"]
+                            onDropped: drop => {
+                                if (drop.hasUrls) {
+                                    var files = [];
+                                    for (var i = 0; i < drop.urls.length; i++)
+                                        files.push(String(drop.urls[i]));
+                                    studio.addReferenceFiles(files);
+                                }
+                            }
+                        }
+                        ColumnLayout {
+                            id: referenceCol
                             anchors.fill: parent
                             anchors.margins: 11
                             spacing: 10
-                            Icon {
-                                name: "image"
-                            }
-                            ColumnLayout {
+                            RowLayout {
                                 Layout.fillWidth: true
-                                spacing: 4
-                                Caption {
-                                    text: "参考图"
-                                    color: Theme.ink
-                                    font.weight: Font.DemiBold
+                                spacing: 8
+                                Icon {
+                                    name: "image"
                                 }
-                                Caption {
-                                    text: s.draft.reference ? s.draft.reference.split(/[\\/]/).pop() : "可选 · PNG、JPEG 或 WebP"
-                                    elide: Text.ElideMiddle
+                                ColumnLayout {
                                     Layout.fillWidth: true
-                                    maximumLineCount: 1
+                                    spacing: 2
+                                    Caption {
+                                        text: page.draftRefs.length > 0
+                                              ? ("参考图（" + page.draftRefs.length + " / 8 · 支持多图融合）")
+                                              : "参考图（支持多图融合）"
+                                        color: Theme.ink
+                                        font.weight: Font.DemiBold
+                                    }
+                                    Caption {
+                                        visible: page.draftRefs.length === 0
+                                        text: "拖拽图片到此，或添加 / 粘贴剪贴板图片"
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
+                                    }
+                                }
+                                MButton {
+                                    text: "粘贴"
+                                    quiet: true
+                                    implicitHeight: 30
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: "从剪贴板粘贴截图或图片"
+                                    onClicked: studio.pasteReferenceFromClipboard()
+                                }
+                                MButton {
+                                    text: page.draftRefs.length > 0 ? "+ 添加" : "添加"
+                                    quiet: true
+                                    implicitHeight: 30
+                                    enabled: page.draftRefs.length < 8
+                                    onClicked: studio.chooseReference()
+                                }
+                                MButton {
+                                    visible: page.draftRefs.length > 0
+                                    text: "清空"
+                                    quiet: true
+                                    implicitHeight: 30
+                                    onClicked: studio.clearReferences()
                                 }
                             }
-                            MButton {
-                                text: s.draft.reference ? "更换" : "添加"
-                                quiet: true
-                                onClicked: studio.chooseReference()
+                            Flow {
+                                visible: page.draftRefUrls.length > 0
+                                Layout.fillWidth: true
+                                spacing: 8
+                                Repeater {
+                                    model: page.draftRefUrls
+                                    delegate: Rectangle {
+                                        required property int index
+                                        required property string modelData
+                                        width: 62
+                                        height: 62
+                                        radius: 9
+                                        color: Theme.surface
+                                        border.color: index === 0 ? Theme.accent : Theme.border
+                                        border.width: index === 0 ? 2 : 1
+                                        clip: true
+                                        Image {
+                                            anchors.fill: parent
+                                            anchors.margins: 2
+                                            source: modelData
+                                            fillMode: Image.PreserveAspectCrop
+                                            sourceSize: Qt.size(124, 124)
+                                            asynchronous: true
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: index > 0 ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                            ToolTip.visible: containsMouse && index > 0
+                                            ToolTip.text: "点击设为 #1 首图（局部重绘底图）"
+                                            onClicked: if (index > 0) studio.moveReferenceToFront(index)
+                                        }
+                                        Rectangle {
+                                            anchors.left: parent.left
+                                            anchors.bottom: parent.bottom
+                                            anchors.margins: 3
+                                            width: idxLbl.implicitWidth + 8
+                                            height: 16
+                                            radius: 5
+                                            color: index === 0 ? Theme.accent : Theme.surface
+                                            Caption {
+                                                id: idxLbl
+                                                anchors.centerIn: parent
+                                                text: "#" + (index + 1)
+                                                font.pixelSize: 9
+                                                font.weight: Font.DemiBold
+                                                color: index === 0 ? Theme.accentText : Theme.ink
+                                            }
+                                        }
+                                        Rectangle {
+                                            anchors.right: parent.right
+                                            anchors.top: parent.top
+                                            anchors.margins: 3
+                                            width: 18
+                                            height: 18
+                                            radius: 9
+                                            color: Theme.surface
+                                            border.color: Theme.border
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "×"
+                                                font.pixelSize: 11
+                                                color: Theme.ink
+                                            }
+                                            TapHandler {
+                                                onTapped: studio.removeReferenceAt(index)
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            MButton {
-                                visible: !!s.draft.reference
-                                text: "移除"
-                                quiet: true
-                                onClicked: studio.setDraft("reference", "")
+                            Rectangle {
+                                visible: page.draftRefs.length > 0
+                                Layout.fillWidth: true
+                                height: 1
+                                color: Theme.border
+                            }
+                            RowLayout {
+                                visible: page.draftRefs.length > 0
+                                Layout.fillWidth: true
+                                spacing: 8
+                                Rectangle {
+                                    visible: !!s.draft.maskUrl
+                                    width: 28
+                                    height: 28
+                                    radius: 6
+                                    color: Theme.surface
+                                    border.color: Theme.accent
+                                    clip: true
+                                    Image {
+                                        anchors.fill: parent
+                                        source: s.draft.maskUrl
+                                        fillMode: Image.PreserveAspectCrop
+                                        sourceSize: Qt.size(56, 56)
+                                    }
+                                }
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 1
+                                    Caption {
+                                        text: s.draft.mask ? "局部重绘蒙版（已就绪）" : "局部重绘蒙版（可选）"
+                                        color: s.draft.mask ? Theme.accent : Theme.ink
+                                        font.weight: Font.DemiBold
+                                        font.pixelSize: 11
+                                    }
+                                    Caption {
+                                        text: s.draft.mask ? s.draft.mask.split(/[\\/]/).pop() : "针对 #1 首图涂抹局部区域重绘"
+                                        elide: Text.ElideMiddle
+                                        Layout.fillWidth: true
+                                        font.pixelSize: 10
+                                    }
+                                }
+                                MButton {
+                                    text: s.draft.mask ? "重绘蒙版" : "涂抹蒙版"
+                                    quiet: true
+                                    implicitHeight: 28
+                                    onClicked: if (page.draftRefUrls.length > 0) maskDialog.openForImage(page.draftRefUrls[0])
+                                }
+                                MButton {
+                                    text: "选文件"
+                                    quiet: true
+                                    implicitHeight: 28
+                                    onClicked: studio.chooseMask()
+                                }
+                                MButton {
+                                    visible: !!s.draft.mask
+                                    text: "清除"
+                                    quiet: true
+                                    implicitHeight: 28
+                                    onClicked: studio.clearMask()
+                                }
                             }
                         }
                     }
@@ -452,12 +653,17 @@ Item {
                         MButton {
                             id: referencePreviewButton
                             objectName: "referencePreviewButton"
-                            text: "作为参考图"
+                            text: "加入参考图"
                             quiet: true
                             enabled: s.caps.reference
                             ToolTip.visible: hovered && !enabled
                             ToolTip.text: "当前模型不支持参考图，请先更换模型。"
                             onClicked: studio.useImageAsReference(page.imagePath)
+                        }
+                        MButton {
+                            text: "在工具中处理"
+                            quiet: true
+                            onClicked: studio.editImage(page.imagePath)
                         }
                     }
                 }

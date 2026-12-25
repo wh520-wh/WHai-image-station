@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QSharedMemory, QTimer, QUrl
-from PySide6.QtGui import QIcon, QWindow
+from PySide6.QtGui import QFont, QIcon, QWindow
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -16,8 +16,12 @@ from src.config.event_loop import close_app_loop, get_app_loop, schedule_async, 
 from src.desktop import StudioBridge
 from src.managers import HistoryManager, PromptManager, QueueManager
 from src.managers.reference_manager import migrate_references
-from src.widgets.main_window import MainWindow
-from src.widgets.theme import APP_STYLESHEET, app_font
+
+
+def _default_app_font() -> QFont:
+    font = QFont("Microsoft YaHei UI" if os.name == "nt" else "Sans Serif")
+    font.setPixelSize(13)
+    return font
 
 
 class ImageMakerApp(QApplication):
@@ -26,22 +30,20 @@ class ImageMakerApp(QApplication):
         self.setApplicationName(constants.APP_NAME)
         self.setApplicationVersion(constants.APP_VERSION)
         self.setWindowIcon(QIcon(str(Path(__file__).parent / "ui" / "assets" / "app.ico")))
-        self.setFont(app_font())
-        self.setStyleSheet(APP_STYLESHEET)
+        self.setFont(_default_app_font())
 
         self._db: database.Database | None = None
-        self._main_window: MainWindow | None = None
         self._cleaned_up = False
         self._bridge: StudioBridge | None = None
         self._engine: QQmlApplicationEngine | None = None
-        if "--widgets" not in argv:
-            QQuickStyle.setStyle("Basic")
-            self._bridge = StudioBridge(self)
-            self._engine = QQmlApplicationEngine(self)
-            self._engine.rootContext().setContextProperty("studio", self._bridge)
-            self._engine.load(QUrl.fromLocalFile(str(Path(__file__).parent / "ui" / "Main.qml")))
-            if not self._engine.rootObjects():
-                raise RuntimeError("Qt Quick 界面加载失败，请检查安装中的 QML 文件。")
+
+        QQuickStyle.setStyle("Basic")
+        self._bridge = StudioBridge(self)
+        self._engine = QQmlApplicationEngine(self)
+        self._engine.rootContext().setContextProperty("studio", self._bridge)
+        self._engine.load(QUrl.fromLocalFile(str(Path(__file__).parent / "ui" / "Main.qml")))
+        if not self._engine.rootObjects():
+            raise RuntimeError("Qt Quick 界面加载失败，请检查安装中的 QML 文件。")
         self.aboutToQuit.connect(self._on_about_to_quit)
 
         # 异步初始化
@@ -77,13 +79,7 @@ class ImageMakerApp(QApplication):
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         set_app_loop(loop)
-        schedule_async(self._async_init(), on_success=lambda _: self._show_window(), on_error=self._show_init_error)
-
-    def _show_window(self):
-
-        if not self._bridge:
-            self._main_window = MainWindow(self._db)
-            self._main_window.show()
+        schedule_async(self._async_init(), on_success=lambda _: None, on_error=self._show_init_error)
 
     def _show_init_error(self, error):
         if "--smoke-test" in self.arguments():
@@ -126,8 +122,6 @@ class ImageMakerApp(QApplication):
             task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
-        if self._main_window:
-            await self._main_window.task_chain_manager.shutdown()
         queue_mgr = QueueManager.get_instance()
         await queue_mgr.stop()
         if self._db:

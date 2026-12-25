@@ -26,6 +26,28 @@ def is_http_url(value: str) -> bool:
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
 
+MAX_REFERENCE_IMAGES = 8
+
+
+def _normalize_references(draft: dict[str, Any]) -> list[str]:
+    refs: list[str] = []
+    seen: set[str] = set()
+    raw_list = draft.get("references")
+    candidates: list[Any] = []
+    if isinstance(raw_list, (list, tuple)):
+        candidates.extend(raw_list)
+    elif isinstance(raw_list, str) and raw_list.strip():
+        candidates.append(raw_list)
+    if draft.get("reference"):
+        candidates.append(draft.get("reference"))
+    for item in candidates:
+        cleaned = str(item or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            refs.append(cleaned)
+    return refs
+
+
 def generation_options(
     interface_type: str,
     model_id: str,
@@ -92,14 +114,26 @@ def generation_options(
     if isinstance(draft.get("extra_body"), dict) and draft["extra_body"]:
         params["extra_body"] = dict(draft["extra_body"])
 
-    raw_reference = str(draft.get("reference") or "").strip()
-    if raw_reference and not caps["reference"] and strict_reference:
+    raw_references = _normalize_references(draft)
+    raw_mask = str(draft.get("mask") or draft.get("mask_image") or "").strip()
+    if (raw_references or raw_mask) and not caps["reference"] and strict_reference:
         raise ValueError("当前模型未开启参考图支持，请在「来源」的模型能力中启用参考图。")
-    reference = raw_reference if caps["reference"] else ""
-    if reference and not is_http_url(reference) and not Path(reference).is_file():
-        raise ValueError("参考图文件不存在，请重新选择。")
+    references = raw_references if caps["reference"] else []
+    mask = raw_mask if caps["reference"] else ""
+    if len(references) > MAX_REFERENCE_IMAGES:
+        raise ValueError(f"参考图最多支持 {MAX_REFERENCE_IMAGES} 张，请删减后重试。")
+    for ref in references:
+        if not is_http_url(ref) and not Path(ref).is_file():
+            raise ValueError("参考图文件不存在，请重新选择。")
+    if mask:
+        if not references:
+            raise ValueError("使用局部重绘蒙版（mask）时，请先至少提供一张参考图。")
+        if not is_http_url(mask) and not Path(mask).is_file():
+            raise ValueError("蒙版文件不存在，请重新选择。")
     return {
         "params": params,
         "negative_prompt": str(draft.get("negative_prompt") or "") if caps["negative"] else "",
-        "reference_image_path": reference or None,
+        "reference_image_path": references[0] if references else None,
+        "reference_image_paths": references,
+        "mask_image_path": mask or None,
     }

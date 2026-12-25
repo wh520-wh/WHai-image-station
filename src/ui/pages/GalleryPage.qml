@@ -180,8 +180,41 @@ Item {
                                         color: record.status === "FAILED" ? Theme.danger : Theme.muted
                                     }
                                 }
+                                HoverHandler {
+                                    id: cardHover
+                                }
                                 TapHandler {
                                     onTapped: studio.viewRecord(record)
+                                }
+                                Rectangle {
+                                    visible: cardHover.hovered && record.status === "COMPLETED" && !!record.image_path
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.bottom: parent.bottom
+                                    height: 36
+                                    color: Theme.dark ? "#D91D2420" : "#EBFFFFFF"
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 6
+                                        anchors.rightMargin: 6
+                                        spacing: 4
+                                        MButton {
+                                            visible: !record.isLocalEdit
+                                            text: "复用"
+                                            quiet: true
+                                            implicitHeight: 26
+                                            Layout.fillWidth: true
+                                            onClicked: studio.reuseRecord(record)
+                                        }
+                                        MButton {
+                                            text: "加参考图"
+                                            quiet: true
+                                            implicitHeight: 26
+                                            Layout.fillWidth: true
+                                            enabled: s.caps.reference
+                                            onClicked: studio.useImageAsReference(record.image_path)
+                                        }
+                                    }
                                 }
                                 Rectangle {
                                     visible: (record.images || []).length > 1

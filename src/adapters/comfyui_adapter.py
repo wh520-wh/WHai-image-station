@@ -187,8 +187,11 @@ class ComfyUIAdapter(BaseAdapter):
         self,
         task: GenerationTask,
         config: PlatformConfig,
-        uploaded_reference: str = "",
+        uploaded_references: list[str] | None = None,
+        uploaded_mask: str = "",
     ) -> dict[str, Any]:
+        uploaded_refs = list(uploaded_references or [])
+        uploaded_reference = uploaded_refs[0] if uploaded_refs else ""
         params = task.params or {}
         size = str(params.get("size") or "1024x1024").lower().replace("×", "x")
         parts = size.split("x")
@@ -216,24 +219,26 @@ class ComfyUIAdapter(BaseAdapter):
         if isinstance(custom_workflow, str) and custom_workflow.strip():
             custom_workflow = json.loads(custom_workflow)
         if isinstance(custom_workflow, dict) and custom_workflow:
-            return render_workflow_template(
-                custom_workflow,
-                {
-                    "prompt": task.prompt,
-                    "negative_prompt": task.negative_prompt or "",
-                    "width": width,
-                    "height": height,
-                    "seed": seed,
-                    "batch_size": batch_size,
-                    "checkpoint": checkpoint,
-                    "reference_image": uploaded_reference,
-                    "denoise": denoise,
-                    "steps": steps,
-                    "cfg": cfg,
-                    "sampler_name": sampler_name,
-                    "scheduler": scheduler,
-                },
-            )
+            variables: dict[str, Any] = {
+                "prompt": task.prompt,
+                "negative_prompt": task.negative_prompt or "",
+                "width": width,
+                "height": height,
+                "seed": seed,
+                "batch_size": batch_size,
+                "checkpoint": checkpoint,
+                "reference_image": uploaded_reference,
+                "reference_images": uploaded_refs,
+                "mask_image": uploaded_mask,
+                "denoise": denoise,
+                "steps": steps,
+                "cfg": cfg,
+                "sampler_name": sampler_name,
+                "scheduler": scheduler,
+            }
+            for idx, ref_name in enumerate(uploaded_refs, start=1):
+                variables[f"reference_image_{idx}"] = ref_name
+            return render_workflow_template(custom_workflow, variables)
 
         if uploaded_reference:
             return build_default_img2img_workflow(
@@ -269,11 +274,24 @@ class ComfyUIAdapter(BaseAdapter):
         started_at = time.perf_counter()
         try:
             client = self.get_http_client(config)
-            uploaded_ref = ""
-            if task.reference_image_path:
-                uploaded_ref = await self.upload_reference_image(task.reference_image_path, config, client, headers)
+            uploaded_refs: list[str] = []
+            ref_paths = task.get_reference_paths()
+            for idx, ref_item in enumerate(ref_paths, start=1):
+                label = f"上传参考图到 ComfyUI ({idx}/{len(ref_paths)})" if len(ref_paths) > 1 else "上传参考图到 ComfyUI"
+                await self.report_progress(task, 2.0, 5.0, label)
+                uploaded_refs.append(await self.upload_reference_image(ref_item, config, client, headers))
+            uploaded_mask = ""
+            if task.mask_image_path:
+                await self.report_progress(task, 2.5, 5.0, "上传蒙版到 ComfyUI")
+                uploaded_mask = await self.upload_reference_image(task.mask_image_path, config, client, headers)
 
-            workflow = self._resolve_workflow(task, config, uploaded_reference=uploaded_ref)
+            workflow = self._resolve_workflow(
+                task,
+                config,
+                uploaded_references=uploaded_refs,
+                uploaded_mask=uploaded_mask,
+            )
+            await self.report_progress(task, 3.0, 5.0, f"提交 ComfyUI 工作流 ({config.model_name})")
             client_id = f"whai-{uuid4().hex[:12]}"
             submit_resp = await client.post(
                 prompt_url,
@@ -294,8 +312,16 @@ class ComfyUIAdapter(BaseAdapter):
             timeout_sec = max(10.0, float(extra_cfg.get("timeout", constants.REQUEST_TIMEOUT)))
             deadline = time.monotonic() + timeout_sec
             entry: dict[str, Any] | None = None
+            poll_count = 0
 
             while time.monotonic() < deadline:
+                poll_count += 1
+                await self.report_progress(
+                    task,
+                    min(3.9, 3.1 + poll_count * 0.05),
+                    5.0,
+                    f"等待 ComfyUI 出图（第 {poll_count} 次轮询）",
+                )
                 poll_resp = await client.get(history_url, headers=headers)
                 poll_resp.raise_for_status()
                 history_data = poll_resp.json()
@@ -334,6 +360,7 @@ class ComfyUIAdapter(BaseAdapter):
                 raise ValueError("ComfyUI 工作流已结束，但未产生任何输出图片（请确认包含 SaveImage 节点）。")
 
             os.makedirs(constants.GENERATIONS_DIR, exist_ok=True)
+            await self.report_progress(task, 4.0, 5.0, f"下载并保存 {len(image_urls)} 张图片")
             paths = await self.save_image_refs(image_urls, task, config)
             duration_ms = int((time.perf_counter() - started_at) * 1000)
             diagnostic = Diagnostic(

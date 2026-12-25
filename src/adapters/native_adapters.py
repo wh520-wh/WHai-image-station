@@ -30,6 +30,7 @@ class NativeImageAdapter(BaseAdapter):
     async def generate(self, task: GenerationTask, config: PlatformConfig) -> GenerationResult:
         try:
             refs = await self.request_images(task, config)
+            await self.report_progress(task, 4.0, 5.0, f"下载并保存 {len(refs)} 张图片")
             paths = await self.save_image_refs(refs, task, config)
             return GenerationResult(success=True, image_paths=paths)
         except Exception as exc:
@@ -76,16 +77,38 @@ class GeminiAdapter(NativeImageAdapter):
         image_size = task.params.get("quality", "1K")
         if image_size not in model_capabilities("gemini", config.model_name)["qualities"]:
             raise ValueError("当前模型不支持这个分辨率，请选择可用选项。")
-        parts = [{"type": "text", "text": task.prompt}]
-        if task.reference_image_path:
+        prompt_text = task.prompt
+        ref_paths = task.get_reference_paths()
+        if task.mask_image_path:
+            prompt_text = (
+                f"{prompt_text}\n\n"
+                "Inpainting mask instruction: The final attached image is the edit mask; "
+                "only regenerate the masked/transparent regions while preserving all other areas."
+            )
+        parts = [{"type": "text", "text": prompt_text}]
+        client = self.get_http_client(config)
+        headers = self.build_headers(config)
+        for idx, ref_item in enumerate(ref_paths, start=1):
+            label = f"准备参考图 ({idx}/{len(ref_paths)})" if len(ref_paths) > 1 else "准备参考图"
+            await self.report_progress(task, 2.0, 5.0, label)
             prepared = await self._uploader.prepare_reference(
-                task.reference_image_path,
+                ref_item,
                 "base64_json",
                 config,
-                self.get_http_client(config),
-                provider_headers=self.build_headers(config),
+                client,
+                provider_headers=headers,
             )
             parts.append({"type": "image", "data": prepared.base64_data, "mime_type": prepared.mime_type})
+        if task.mask_image_path:
+            await self.report_progress(task, 2.5, 5.0, "准备局部重绘蒙版")
+            prepared_mask = await self._uploader.prepare_reference(
+                task.mask_image_path,
+                "base64_json",
+                config,
+                client,
+                provider_headers=headers,
+            )
+            parts.append({"type": "image", "data": prepared_mask.base64_data, "mime_type": prepared_mask.mime_type})
         payload = {
             "model": config.model_name,
             "input": parts,
@@ -98,10 +121,11 @@ class GeminiAdapter(NativeImageAdapter):
         for extra in (config.capabilities.get("extra_body"), (task.params or {}).get("extra_body")):
             if isinstance(extra, dict):
                 payload.update(extra)
-        response = await self.get_http_client(config).post(
+        await self.report_progress(task, 3.0, 5.0, f"正在调用 {config.source_name or config.name} / {config.model_name}")
+        response = await client.post(
             self.build_url(config.api_base_url, "/interactions"),
             json=payload,
-            headers=self.build_headers(config),
+            headers=headers,
         )
         response.raise_for_status()
         data = response.json()
@@ -131,17 +155,25 @@ class MiniMaxAdapter(NativeImageAdapter):
             raise ValueError("MiniMax 提示词不能超过 1500 字符")
         if task.params.get("seed") not in (None, ""):
             payload["seed"] = int(task.params["seed"])
-        if task.reference_image_path:
-            prepared = await self._uploader.prepare_reference(
-                task.reference_image_path,
-                "data_uri",
-                config,
-                self.get_http_client(config),
-                provider_headers=self.build_headers(config),
-            )
-            payload["subject_reference"] = [
-                {"type": "character", "image_file": prepared.url or prepared.data_uri}
-            ]
+        ref_paths = task.get_reference_paths()
+        if task.mask_image_path:
+            raise ValueError("MiniMax 接口暂不支持局部重绘蒙版（mask），请改用 OpenAI / Gemini 节点。")
+        if ref_paths:
+            subjects = []
+            client = self.get_http_client(config)
+            headers = self.build_headers(config)
+            for idx, ref_item in enumerate(ref_paths, start=1):
+                await self.report_progress(task, 2.0, 5.0, f"准备参考图 ({idx}/{len(ref_paths)})")
+                prepared = await self._uploader.prepare_reference(
+                    ref_item,
+                    "data_uri",
+                    config,
+                    client,
+                    provider_headers=headers,
+                )
+                subjects.append({"type": "character", "image_file": prepared.url or prepared.data_uri})
+            payload["subject_reference"] = subjects
+        await self.report_progress(task, 3.0, 5.0, f"正在调用 {config.source_name or config.name} / {config.model_name}")
         response = await self.get_http_client(config).post(
             self.build_url(config.api_base_url, "/image_generation"),
             json=payload,
@@ -182,8 +214,11 @@ class FluxAdapter(NativeImageAdapter):
         if target.scheme != "https" or not trusted:
             raise ValueError("FLUX 返回了不受信任的任务查询地址")
         deadline = time.monotonic() + 300
+        poll_count = 0
         while time.monotonic() < deadline:
             await asyncio.sleep(0.5)
+            poll_count += 1
+            await self.report_progress(task, min(3.9, 3.1 + poll_count * 0.04), 5.0, f"轮询 FLUX 任务（第 {poll_count} 次）")
             response = await client.get(polling_url, headers=headers)
             response.raise_for_status()
             result = response.json()
@@ -221,18 +256,41 @@ class GeminiGenerateContentAdapter(NativeImageAdapter):
         image_size = str(params.get("quality") or caps["qualities"][0])
         aspect_ratio = str(params.get("size") or caps["sizes"][0])
 
-        parts: list[dict] = [{"text": task.prompt}]
-        if task.reference_image_path:
+        prompt_text = task.prompt
+        ref_paths = task.get_reference_paths()
+        if task.mask_image_path:
+            prompt_text = (
+                f"{prompt_text}\n\n"
+                "Inpainting mask instruction: The final attached image is the edit mask; "
+                "only regenerate the masked/transparent regions while preserving all other areas."
+            )
+        parts: list[dict] = [{"text": prompt_text}]
+        client = self.get_http_client(config)
+        headers = self.build_headers(config)
+        if ref_paths:
             if not caps.get("reference", True):
                 raise ValueError("当前模型未开启参考图支持，请在来源的模型能力设置中启用参考图。")
-            prepared = await self._uploader.prepare_reference(
-                task.reference_image_path,
+            for idx, ref_item in enumerate(ref_paths, start=1):
+                label = f"准备参考图 ({idx}/{len(ref_paths)})" if len(ref_paths) > 1 else "准备参考图"
+                await self.report_progress(task, 2.0, 5.0, label)
+                prepared = await self._uploader.prepare_reference(
+                    ref_item,
+                    "base64_json",
+                    config,
+                    client,
+                    provider_headers=headers,
+                )
+                parts.append({"inlineData": {"mimeType": prepared.mime_type, "data": prepared.base64_data}})
+        if task.mask_image_path:
+            await self.report_progress(task, 2.5, 5.0, "准备局部重绘蒙版")
+            prepared_mask = await self._uploader.prepare_reference(
+                task.mask_image_path,
                 "base64_json",
                 config,
-                self.get_http_client(config),
-                provider_headers=self.build_headers(config),
+                client,
+                provider_headers=headers,
             )
-            parts.append({"inlineData": {"mimeType": prepared.mime_type, "data": prepared.base64_data}})
+            parts.append({"inlineData": {"mimeType": prepared_mask.mime_type, "data": prepared_mask.base64_data}})
 
         image_config: dict[str, str] = {}
         if aspect_ratio:
@@ -253,10 +311,11 @@ class GeminiGenerateContentAdapter(NativeImageAdapter):
                 payload.update(extra)
 
         model_path = config.model_name if config.model_name.startswith("models/") else f"models/{config.model_name}"
-        response = await self.get_http_client(config).post(
+        await self.report_progress(task, 3.0, 5.0, f"正在调用 {config.source_name or config.name} / {config.model_name}")
+        response = await client.post(
             self.build_url(config.api_base_url, f"/{model_path}:generateContent"),
             json=payload,
-            headers=self.build_headers(config),
+            headers=headers,
         )
         response.raise_for_status()
         data = response.json()

@@ -77,6 +77,13 @@ ApplicationWindow {
         confirmDialog.action = action;
         confirmDialog.open();
     }
+    Shortcut { sequence: "Ctrl+1"; enabled: s.ready && !modalOpen; onActivated: appWindow.currentPage = "create" }
+    Shortcut { sequence: "Ctrl+2"; enabled: s.ready && !modalOpen; onActivated: appWindow.currentPage = "gallery" }
+    Shortcut { sequence: "Ctrl+3"; enabled: s.ready && !modalOpen; onActivated: appWindow.currentPage = "prompts" }
+    Shortcut { sequence: "Ctrl+4"; enabled: s.ready && !modalOpen; onActivated: appWindow.currentPage = "sources" }
+    Shortcut { sequence: "Ctrl+5"; enabled: s.ready && !modalOpen; onActivated: appWindow.currentPage = "tools" }
+    Shortcut { sequence: "Ctrl+6"; enabled: s.ready && !modalOpen; onActivated: appWindow.currentPage = "ai" }
+    Shortcut { sequence: "Ctrl+7"; enabled: s.ready && !modalOpen; onActivated: appWindow.currentPage = "settings" }
     Connections {
         target: studio
         function onNavigate(page) {
@@ -236,6 +243,37 @@ ApplicationWindow {
                     Item {
                         Layout.fillWidth: true
                     }
+                    Rectangle {
+                        visible: s.ready && !!s.sourceName
+                        implicitHeight: 30
+                        implicitWidth: activeModelRow.implicitWidth + 20
+                        radius: 15
+                        color: Theme.surface
+                        border.color: (s.sourceHealth === "auth_failed" || s.sourceHealth === "endpoint_error") ? Theme.danger : Theme.border
+                        RowLayout {
+                            id: activeModelRow
+                            anchors.centerIn: parent
+                            spacing: 7
+                            Rectangle {
+                                width: 7
+                                height: 7
+                                radius: 4
+                                color: !s.sourceConfigured || s.sourceHealth === "auth_failed" || s.sourceHealth === "endpoint_error"
+                                       ? Theme.danger
+                                       : Theme.accent
+                            }
+                            Caption {
+                                text: s.sourceName + (s.modelDisplayName ? " · " + s.modelDisplayName : "")
+                                color: Theme.ink
+                                font.pixelSize: 11
+                                font.weight: Font.Medium
+                            }
+                        }
+                        TapHandler {
+                            onTapped: studio.configureSource()
+                        }
+                    }
+                    Item { width: 8 }
                     Rectangle {
                         width: 6
                         height: 6

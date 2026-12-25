@@ -7,6 +7,53 @@ src_path = os.path.join(src_dir, 'src')
 console_build = os.environ.get('WHAI_CONSOLE_BUILD') == '1'
 application_name = 'WHai-image-station-debug' if console_build else 'WHai-image-station'
 
+_COMMON_EXCLUDES = [
+    'setuptools',
+    'pkg_resources',
+    'pygame',
+    'yt_dlp',
+    'tkinter',
+    '_tkinter',
+    'unittest',
+    'pydoc',
+    'doctest',
+    'pytest',
+    'pip',
+]
+
+_UNUSED_QT_EXCLUDES = [
+    'PySide6.QtWebEngineCore',
+    'PySide6.QtWebEngineWidgets',
+    'PySide6.QtWebEngineQuick',
+    'PySide6.Qt3DCore',
+    'PySide6.Qt3DRender',
+    'PySide6.Qt3DInput',
+    'PySide6.Qt3DLogic',
+    'PySide6.Qt3DExtras',
+    'PySide6.Qt3DAnimation',
+    'PySide6.QtMultimedia',
+    'PySide6.QtMultimediaWidgets',
+    'PySide6.QtCharts',
+    'PySide6.QtPdf',
+    'PySide6.QtPdfWidgets',
+    'PySide6.QtSql',
+    'PySide6.QtTest',
+    'PySide6.QtDesigner',
+    'PySide6.QtHelp',
+    'PySide6.QtBluetooth',
+    'PySide6.QtNfc',
+    'PySide6.QtPositioning',
+    'PySide6.QtLocation',
+    'PySide6.QtSensors',
+    'PySide6.QtSerialPort',
+    'PySide6.QtWebSockets',
+    'PySide6.QtOpenGLWidgets',
+    'PySide6.QtPrintSupport',
+    'PySide6.QtXml',
+    'PySide6.QtQuick3D',
+    'PySide6.QtQuickWidgets',
+]
+
 gui_a = Analysis(
     [os.path.join(src_path, 'main.py')],
     pathex=[src_dir],
@@ -16,9 +63,9 @@ gui_a = Analysis(
     hookspath=[os.path.join(src_dir, 'tools', 'pyinstaller_hooks')],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['setuptools', 'pkg_resources', 'pygame', 'yt_dlp'],
+    excludes=_COMMON_EXCLUDES + _UNUSED_QT_EXCLUDES,
     noarchive=False,
-    optimize=0,
+    optimize=1,
 )
 
 cli_a = Analysis(
@@ -30,10 +77,19 @@ cli_a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['PySide6', 'shiboken6', 'setuptools', 'pkg_resources', 'pygame', 'yt_dlp'],
+    excludes=['PySide6', 'shiboken6'] + _COMMON_EXCLUDES,
     noarchive=False,
-    optimize=0,
+    optimize=1,
 )
+
+def _keep_qt_data(entry):
+    dest = entry[0].replace('\\', '/').lower()
+    if '/translations/' in dest and dest.endswith('.qm'):
+        name = os.path.basename(dest)
+        return name.startswith(('qt_zh_cn', 'qtbase_zh_cn', 'qt_en', 'qtbase_en'))
+    return True
+
+gui_a.datas = [entry for entry in gui_a.datas if _keep_qt_data(entry)]
 
 if os.name == 'nt':
     # Qt uses the Windows ICU ABI; a different ICU on PATH breaks QtCore loading.

@@ -10,28 +10,31 @@ A local-first unified AI image generation and processing hub combining a **QML /
 
 - **Unified Desktop, CLI & MCP**: Images generated or processed via the CLI or any AI agent flow automatically into the desktop gallery with origin tracking (`desktop` / `cli` / `mcp`) and usage statistics.
 - **Multi-Protocol & Relay Compatibility**: Ships with official presets for OpenAI, Google Gemini, Black Forest Labs (FLUX.2), and MiniMax, plus full **New-API / One-API** support across `/v1/images/*`, `/v1/chat/completions` image generation, Gemini `:generateContent` relays, and automatic async `GET /v1/tasks/{task_id}` polling.
-- **Flexible Reference Image & Upload Pipeline**: Configure per-model reference image support, `extra_body` pass-through, and four reference transports (`multipart` / `data_uri` / `base64_json` / `url_only`), including provider file uploads and custom HTTP upload endpoints.
-- **Local ComfyUI Workflows**: Built-in default txt2img and img2img workflows plus custom ComfyUI API Workflow JSON support with `{{prompt}}` / `{{seed}}` template placeholders — zero API key required for local or LAN ComfyUI instances.
+- **Multi-Image Reference Fusion & Mask Inpainting**: End-to-end support for up to 8 reference images and RGBA transparent-hole inpainting masks across OpenAI `/v1/images/edits` (`image[]` + `mask`), New-API chat/JSON relays, Gemini, MiniMax, and ComfyUI (`{{reference_image_1..N}}` / `{{mask_image}}`), complete with a built-in desktop mask brush editor, drag-and-drop, and clipboard paste.
+- **Local ComfyUI Workflows**: Built-in default txt2img and img2img workflows plus custom ComfyUI API Workflow JSON support with `{{prompt}}` / `{{reference_image_1}}` / `{{mask_image}}` / `{{seed}}` template placeholders — zero API key required for local or LAN ComfyUI instances.
 - **Structured Node Profiles & Read-Only Auto-Discovery**: Import and export sanitized `whai-node-profile/v1` JSON files or single-line `whai://node/v1/...` share codes; discover remote models and infer capabilities via read-only endpoints without triggering paid generation calls.
-- **One-Click Multi-Agent MCP & Companion Skill Installer**: Automatically detects and configures 11 mainstream AI agents with stdio MCP and the proactive `whai-image-station` skill, with atomic writes, automatic config backups, and live `whai mcp doctor` verification.
+- **One-Click Multi-Agent MCP & Companion Skill Installer**: Automatically detects and configures 11 mainstream AI agents with stdio MCP (supporting `notifications/progress` stage heartbeats and immediate `notifications/cancelled` handling) and the proactive `whai-image-station` skill, with atomic writes, automatic config backups, and live `whai mcp doctor` verification.
 - **Full Desktop Workbench & Offline Tools**: Queue-driven creation, database-backed gallery search, prompt templates, sequential task chains, zero-cost offline Pillow editing (convert, resize, compress, interactive crop, rotate), undoable storage cleanup, and `.imbackup` migration.
 
 ## Quick Start
 
 ### 1. Install
 
-On Windows, double-click `start.bat`, or set up a virtual environment manually:
+- **Lightweight CLI + MCP only (zero Qt dependency — Windows / macOS / Linux / WSL)**:
+
+```bash
+pip install git+https://github.com/wh520-wh/WHai-image-station.git
+# or from a local checkout
+pip install -e .
+```
+
+- **Full Install (QML Desktop Studio + CLI + MCP)**:
+
+On Windows, download the portable bundle from [GitHub Releases](https://github.com/wh520-wh/WHai-image-station/releases) (`WHai-image-station.exe` + `whai.exe`), or install from source with the `desktop` extra:
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e .
-```
-
-On Linux / macOS:
-
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -e .
+.\.venv\Scripts\python.exe -m pip install -e ".[desktop]"
 ```
 
 ### 2. Launch Desktop Studio or CLI
@@ -84,9 +87,9 @@ whai
 ```
 
 - **First-Run Setup Wizard**: If no active image source is configured yet, `whai` walks you through adding a New-API/One-API relay (with read-only model discovery), importing a `whai://node/v1/...` Node Profile, configuring an official provider, or connecting local ComfyUI — plus optional one-click AI Agent MCP & `PATH` setup. Re-run anytime with `whai setup` or `/setup`.
-- **Interactive TUI/REPL**: Features a live bottom status bar, persistent up/down prompt history, `/` slash-command completion, and `@` local image file completion:
+- **Interactive TUI/REPL**: Features a live bottom status bar, animated stage spinner with elapsed time (`Ctrl+C` cancels the active request without exiting the REPL), persistent up/down prompt history, `/` slash-command completion, and `@` / `@mask:` local image completion:
   - **Type any prompt and press Enter** to generate directly into the current folder (e.g. `./whai_minimalist_coffee_20261222_173509.png`).
-  - **Inline reference editing**: Type `@./sketch.png turn the background into snowy alpine mountains` to attach a one-shot reference image.
+  - **Multi-ref & local mask inpainting**: Type `@./subject.png @./scene.jpg blend into a cinematic poster` or `@./base.png @mask:./mask.png replace the masked region with neon signage`.
 
 Common Slash Commands:
 
@@ -95,7 +98,8 @@ Common Slash Commands:
 | `/model [index or id]` | List or switch the active default source & model |
 | `/size 16:9` · `/quality 2K` · `/n 2` | Set size/aspect ratio, quality/resolution, and image count |
 | `/format webp` · `/transparent on` | Switch output format and transparent background |
-| `/ref ./a.png` · `/ref clear` | Attach or clear a sticky reference image (local path or URL) |
+| `/ref ./a.png` · `/ref remove 1` · `/ref clear` | Attach/manage up to 8 reference images or clear all |
+| `/mask ./m.png` · `/mask clear` | Attach or clear a local inpainting mask image |
 | `/edit ./a.png resize 1280 webp` | Zero-cost offline editing (`resize` / `convert` / `compress` / `rotate` / `crop`) |
 | `/out ./img` · `/local off` | Change output subfolder for this session, or archive to gallery only |
 | `/open` · `/ui` | Open the last generated image / launch the desktop GUI in background |
@@ -111,9 +115,10 @@ You can also generate images directly in one command without typing `gen` (every
 whai "Minimalist Nordic ceramic coffee cup product photo, soft morning light"
 whai --size 16:9 -n 2 "Sunrise over an alpine wooden cabin"
 
-# One-shot reference image editing (inline @file or -r flag)
-whai "@./hero.png Place the cup on a sunlit alpine wooden terrace"
-whai -r ./hero.png -o ./hero_edit.png "Clean white studio background"
+# Multi-image fusion & local mask inpainting (inline @files, repeatable -r, or --mask)
+whai "@./person.png @./street.jpg Blend the subject naturally into the cyberpunk street"
+whai -r ./person.png -r ./street.jpg -o ./fusion.png "Cinematic poster fusion"
+whai -r ./hero.png --mask ./mask.png -o ./inpaint.png "Replace masked region with red neon sign"
 
 # Archive to desktop gallery only without writing a copy into CWD
 whai --no-local "Test prompt"
@@ -173,7 +178,7 @@ whai mcp uninstall
 | Tool | Description |
 | --- | --- |
 | `list_image_models` | List agent-enabled sources, models, protocols, and capabilities (reference editing, transparency, negative prompt, seed) |
-| `generate_image` | Generate or edit images, save into the shared gallery, optionally copy to `output_path`, and return compact 512px JPEG preview thumbnails |
+| `generate_image` | Text-to-image, multi-image reference fusion (`reference_images`), and mask inpainting (`mask_image`) with progress heartbeats, cancellation, `output_path` copy, and 512px preview thumbnails |
 | `edit_local_image` | Run offline Pillow image processing (`convert`, `resize`, `compress`, `crop`, `rotate`) at zero API cost |
 | `search_gallery` | Search shared history by keyword, status, or origin (`desktop` / `cli` / `mcp`) |
 | `list_prompt_templates` | Retrieve saved prompt and style templates for consistent visual output |

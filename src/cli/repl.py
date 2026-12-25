@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
+import importlib.util
 import os
 import shlex
 import subprocess
@@ -22,11 +24,13 @@ from src.cli.local_output import (
     IMAGE_EXTENSIONS,
     copy_edited_to_dir,
     copy_generated_to_dir,
-    parse_inline_reference,
+    parse_inline_references,
 )
 from src.cli.setup_wizard import AskFn, PrintFn, run_setup_wizard
+from src.cli.spinner import TerminalSpinner
 from src.config import constants
 from src.config.database import Database
+from src.config.generation import MAX_REFERENCE_IMAGES
 from src.managers.generation_service import (
     edit_local_image,
     generate_image,
@@ -41,7 +45,8 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/n", "设置每次生成张数，如 /n 2"),
     ("/format", "设置输出格式：png / jpeg / webp"),
     ("/transparent", "开关透明背景：/transparent on|off"),
-    ("/ref", "挂载参考图路径/URL，或 /ref clear 清除"),
+    ("/ref", "管理多张参考图：/ref <路径> 添加，/ref remove <序号> 删除，/ref clear 清空"),
+    ("/mask", "挂载局部重绘蒙版：/mask <路径> 或 /mask clear 清除"),
     ("/neg", "设置负向提示词，或 /neg clear 清除"),
     ("/seed", "设置随机种子整数，或 /seed clear 清除"),
     ("/out", "切换当前会话图片输出目录，或 /out reset 恢复当前目录"),
@@ -95,9 +100,19 @@ class ReplState:
     transparent: bool = False
     negative_prompt: str = ""
     seed: int | None = None
-    reference_image: str = ""
+    reference_images: list[str] = field(default_factory=list)
+    mask_image: str = ""
     last_outputs: list[str] = field(default_factory=list)
     models_cache: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def reference_image(self) -> str:
+        return self.reference_images[0] if self.reference_images else ""
+
+    @reference_image.setter
+    def reference_image(self, value: str) -> None:
+        cleaned = (value or "").strip()
+        self.reference_images = [cleaned] if cleaned else []
 
     def apply_model(self, item: dict[str, Any]) -> None:
         self.source_id = item["source_id"]
@@ -149,15 +164,24 @@ class WhaiCompleter(Completer):
         text = document.text_before_cursor
         stripped = text.lstrip()
 
-        # 1. Inline `@` image path completion anywhere in prompt
+        # 1. Inline `@` / `@mask:` image path completion anywhere in prompt
         at_pos = text.rfind("@")
         if at_pos >= 0 and (at_pos == 0 or text[at_pos - 1].isspace()):
             frag = text[at_pos + 1 :]
             if " " not in frag:
-                low = frag.lower()
+                is_mask_prefix = frag.lower().startswith("mask:")
+                search_frag = frag[5:] if is_mask_prefix else frag
+                low = search_frag.lower()
+                if not is_mask_prefix and "mask:".startswith(frag.lower()) and frag:
+                    yield Completion("mask:", start_position=-len(frag), display_meta="局部重绘蒙版")
                 for rel in _scan_local_images(self.state.cwd):
                     if not low or low in rel.lower():
-                        yield Completion(rel, start_position=-len(frag), display_meta="本地图片")
+                        completion_text = f"mask:{rel}" if is_mask_prefix else rel
+                        yield Completion(
+                            completion_text,
+                            start_position=-len(frag),
+                            display_meta="蒙版图片" if is_mask_prefix else "本地图片",
+                        )
                 return
 
         if not stripped.startswith("/"):
@@ -205,9 +229,11 @@ class WhaiCompleter(Completer):
             for sub, desc in (("status", "扫描 Agent 状态"), ("install", "一键接入已检测 Agent"), ("doctor", "运行握手自检")):
                 if sub.startswith(arg_low):
                     yield Completion(sub, start_position=-len(arg), display_meta=desc)
-        elif cmd in ("/ref", "/edit"):
-            if cmd == "/ref" and "clear".startswith(arg_low):
-                yield Completion("clear", start_position=-len(arg), display_meta="清除当前参考图")
+        elif cmd in ("/ref", "/mask", "/edit"):
+            if cmd in ("/ref", "/mask") and "clear".startswith(arg_low):
+                yield Completion("clear", start_position=-len(arg), display_meta="清除" + ("全部参考图" if cmd == "/ref" else "当前蒙版"))
+            if cmd == "/ref" and "remove".startswith(arg_low):
+                yield Completion("remove", start_position=-len(arg), display_meta="按序号移除参考图")
             if len(parts) <= (2 if not has_trailing_space else 1):
                 for rel in _scan_local_images(self.state.cwd):
                     if not arg_low or arg_low in rel.lower():
@@ -272,6 +298,11 @@ def launch_desktop_gui() -> str:
             raise FileNotFoundError(f"未找到桌面端程序：{gui_exe}")
         cmd = [str(gui_exe)]
     else:
+        if importlib.util.find_spec("PySide6") is None:
+            raise RuntimeError(
+                '当前环境仅安装了轻量 CLI/MCP（未安装 PySide6 桌面依赖）。'
+                '如需启动桌面端，请安装桌面扩展：pip install "whai-image-station[desktop]"'
+            )
         cmd = [sys.executable, "-m", "src.main"]
 
     kwargs: dict[str, Any] = {
@@ -291,8 +322,9 @@ def launch_desktop_gui() -> str:
 
 def _print_help(print_fn: PrintFn) -> None:
     print_fn("\n常用操作：")
-    print_fn("  直接输入画面描述回车   立即生图并保存到当前目录（同时归档作品库）")
-    print_fn("  @./图片.png 描述文字   单次附带参考图编辑")
+    print_fn("  直接输入画面描述回车         立即生图并保存到当前目录（同时归档作品库）")
+    print_fn("  @./图1.png @./图2.png 描述   单次附带单张或多张参考图融合")
+    print_fn("  @./原图.png @mask:./蒙版.png 局部重绘（透明区域表示重绘区）")
     print_fn("\n斜杠指令：")
     for cmd, desc in SLASH_COMMANDS:
         print_fn(f"  {cmd:<14} {desc}")
@@ -472,25 +504,70 @@ async def handle_slash_command(
 
     if cmd == "/ref":
         if not args:
-            print_fn(f"当前参考图：{state.reference_image or '（无）'}")
+            if not state.reference_images:
+                print_fn("当前参考图：（无）")
+            else:
+                print_fn(f"当前已挂载 {len(state.reference_images)} 张参考图：")
+                for idx, ref_item in enumerate(state.reference_images, start=1):
+                    print_fn(f"  {idx}. {_format_rel_or_abs(ref_item, state.cwd)}")
+            return True
+        if args[0].lower() in ("clear", "none", "off"):
+            state.reference_images = []
+            print_fn("✓ 已清空全部参考图。")
+            return True
+        if args[0].lower() in ("remove", "rm", "del") and len(args) >= 2:
+            if not args[1].isdigit() or not (1 <= int(args[1]) <= len(state.reference_images)):
+                print_fn(f"请输入有效序号（1~{len(state.reference_images)}），例如 `/ref remove 1`。")
+                return True
+            removed = state.reference_images.pop(int(args[1]) - 1)
+            print_fn(f"✓ 已移除参考图：{_format_rel_or_abs(removed, state.cwd)}")
             return True
         raw_ref = " ".join(args).strip()
-        if raw_ref.lower() in ("clear", "none", "off"):
-            state.reference_image = ""
-            print_fn("✓ 已清除参考图。")
-            return True
         if raw_ref.lower().startswith(("http://", "https://")):
-            state.reference_image = raw_ref
-            print_fn(f"✓ 已挂载参考图 URL：{raw_ref}")
+            resolved_ref = raw_ref
+        else:
+            p = Path(raw_ref).expanduser()
+            if not p.is_absolute():
+                p = (state.cwd / p).resolve()
+            if not p.is_file():
+                print_fn(f"未找到图片文件：{p}")
+                return True
+            resolved_ref = str(p)
+        if resolved_ref in state.reference_images:
+            print_fn("该参考图已在列表中。")
             return True
-        p = Path(raw_ref).expanduser()
+        if len(state.reference_images) >= MAX_REFERENCE_IMAGES:
+            print_fn(f"最多可挂载 {MAX_REFERENCE_IMAGES} 张参考图，请先 `/ref remove <序号>` 或 `/ref clear`。")
+            return True
+        state.reference_images.append(resolved_ref)
+        print_fn(
+            f"✓ 已挂载参考图 #{len(state.reference_images)}：{_format_rel_or_abs(resolved_ref, state.cwd)}"
+        )
+        return True
+
+    if cmd == "/mask":
+        if not args:
+            print_fn(
+                f"当前蒙版：{_format_rel_or_abs(state.mask_image, state.cwd) if state.mask_image else '（无）'}"
+            )
+            return True
+        raw_mask = " ".join(args).strip()
+        if raw_mask.lower() in ("clear", "none", "off"):
+            state.mask_image = ""
+            print_fn("✓ 已清除局部重绘蒙版。")
+            return True
+        if raw_mask.lower().startswith(("http://", "https://")):
+            state.mask_image = raw_mask
+            print_fn(f"✓ 已挂载蒙版 URL：{raw_mask}")
+            return True
+        p = Path(raw_mask).expanduser()
         if not p.is_absolute():
             p = (state.cwd / p).resolve()
         if not p.is_file():
-            print_fn(f"未找到图片文件：{p}")
+            print_fn(f"未找到蒙版文件：{p}")
             return True
-        state.reference_image = str(p)
-        print_fn(f"✓ 已挂载参考图：{_format_rel_or_abs(str(p), state.cwd)}")
+        state.mask_image = str(p)
+        print_fn(f"✓ 已挂载局部重绘蒙版：{_format_rel_or_abs(str(p), state.cwd)}")
         return True
 
     if cmd == "/out":
@@ -690,10 +767,12 @@ async def handle_prompt_generation(
     raw_prompt: str,
     *,
     print_fn: PrintFn,
+    interactive_spinner: bool = False,
 ) -> bool:
     """Generate image(s) from a user prompt inside the REPL."""
-    prompt, inline_ref = parse_inline_reference(raw_prompt, cwd=state.cwd)
-    ref = inline_ref or state.reference_image
+    prompt, inline_refs, inline_mask = parse_inline_references(raw_prompt, cwd=state.cwd)
+    refs = list(inline_refs) if inline_refs else list(state.reference_images)
+    mask = inline_mask or state.mask_image
     if not prompt:
         print_fn("请输入画面描述内容。")
         return False
@@ -704,24 +783,39 @@ async def handle_prompt_generation(
             print_fn("当前没有可用模型，请先输入 `/setup` 配置节点。")
             return False
 
-    ref_note = f" | 参考图: {Path(ref).name}" if ref else ""
-    print_fn(f"⏳ 正在生成（{state.source_name} / {state.model_display} · {state.size} · {state.n} 张{ref_note}）...")
+    ref_note = ""
+    if len(refs) == 1:
+        ref_note = f" | 参考图: {Path(refs[0]).name}"
+    elif len(refs) > 1:
+        ref_note = f" | 多图参考: {len(refs)} 张"
+    mask_note = f" | 蒙版: {Path(mask).name}" if mask else ""
+    summary_header = f"{state.source_name} / {state.model_display} · {state.size} · {state.n} 张{ref_note}{mask_note}"
+    use_spinner = interactive_spinner and sys.stderr.isatty()
+    if not use_spinner:
+        print_fn(f"⏳ 正在生成（{summary_header}）...")
+
     try:
-        result = await generate_image(
-            db,
-            prompt=prompt,
-            source=state.source_id,
-            model=state.model_config_id,
-            size=state.size,
-            quality=state.quality,
-            n=state.n,
-            seed=state.seed,
-            negative_prompt=state.negative_prompt,
-            reference_image=ref,
-            output_format=state.output_format,
-            transparent=state.transparent,
-            origin="cli",
-        )
+        async with TerminalSpinner(f"预检中（{summary_header}）", enabled=use_spinner) as spinner:
+            result = await generate_image(
+                db,
+                prompt=prompt,
+                source=state.source_id,
+                model=state.model_config_id,
+                size=state.size,
+                quality=state.quality,
+                n=state.n,
+                seed=state.seed,
+                negative_prompt=state.negative_prompt,
+                reference_images=refs,
+                mask_image=mask,
+                output_format=state.output_format,
+                transparent=state.transparent,
+                origin="cli",
+                progress_callback=spinner.update if use_spinner else None,
+            )
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        print_fn("⏹ 已取消当前生成任务。")
+        return False
     except Exception as exc:
         print_fn(f"✗ 生成失败：{exc}")
         return False
@@ -756,17 +850,29 @@ async def handle_prompt_generation(
 def _build_toolbar(state: ReplState) -> Callable[[], HTML]:
     def _render() -> HTML:
         mdl = f"{state.source_name}/{state.model_id}" if state.model_id else "未配置"
-        if len(mdl) > 30:
-            mdl = mdl[:29] + "…"
-        ref = Path(state.reference_image).name if state.reference_image else "无"
-        if len(ref) > 16:
-            ref = ref[:15] + "…"
+        if len(mdl) > 28:
+            mdl = mdl[:27] + "…"
+        if not state.reference_images:
+            ref = "无"
+        elif len(state.reference_images) == 1:
+            ref = Path(state.reference_images[0]).name
+            if len(ref) > 14:
+                ref = ref[:13] + "…"
+        else:
+            ref = f"{len(state.reference_images)}张"
+        mask_seg = ""
+        if state.mask_image:
+            m_name = Path(state.mask_image).name
+            if len(m_name) > 12:
+                m_name = m_name[:11] + "…"
+            mask_seg = f" <toolbar-sep>│</toolbar-sep> <toolbar-key>蒙版:</toolbar-key> {html.escape(m_name)}"
         out = "当前目录" if (state.save_local and state.output_dir == state.cwd) else (state.output_dir.name if state.save_local else "仅作品库")
         return HTML(
             f" <toolbar-key>模型:</toolbar-key> {html.escape(mdl)}"
             f" <toolbar-sep>│</toolbar-sep> <toolbar-key>尺寸:</toolbar-key> {html.escape(state.size or '-')}"
             f" <toolbar-sep>│</toolbar-sep> <toolbar-key>张数:</toolbar-key> {state.n}"
             f" <toolbar-sep>│</toolbar-sep> <toolbar-key>参考图:</toolbar-key> {html.escape(ref)}"
+            f"{mask_seg}"
             f" <toolbar-sep>│</toolbar-sep> <toolbar-key>保存:</toolbar-key> {html.escape(out)}"
             f" <toolbar-sep>│</toolbar-sep> /help · Ctrl+D 退出 "
         )
@@ -830,7 +936,7 @@ async def run_interactive_cli(
                 if not keep_going:
                     return 0
             else:
-                await handle_prompt_generation(db, state, line, print_fn=print_fn)
+                await handle_prompt_generation(db, state, line, print_fn=print_fn, interactive_spinner=True)
     finally:
         from src.adapters import get_all_adapters
 

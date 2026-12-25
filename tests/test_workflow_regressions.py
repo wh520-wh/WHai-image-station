@@ -1,13 +1,9 @@
 import asyncio
-from datetime import datetime
 
 import pytest
 
 from src.managers.queue_manager import QueueManager
 from src.models.task import GenerationTask
-from src.widgets.generation_panel import GenerationPanel
-from src.widgets.history_panel import HistoryPanel
-from src.widgets.settings_dialog import SettingsDialog
 
 
 @pytest.mark.asyncio
@@ -37,41 +33,6 @@ async def test_waiting_tasks_remain_visible_and_cancellable_while_worker_is_busy
         manager._running = False
         release.set()
         await worker
-
-
-def test_queue_card_updates_after_task_status_changes(qapp):
-    manager = QueueManager()
-    panel = GenerationPanel(manager)
-    task = GenerationTask(prompt="test")
-    manager.add_task(task)
-    panel.refresh_queue()
-    task.status = "COMPLETED"
-    panel.refresh_queue()
-    assert panel.queue_container.itemAt(0).widget().task["status"] == "COMPLETED"
-
-
-def test_same_source_refresh_preserves_user_parameters(qapp):
-    panel = GenerationPanel(QueueManager())
-    sources = [{"id": "source", "name": "Test", "interface_type": "openai_images"}]
-    models = {"source": [{"id": "model", "model_id": "gpt-image-1", "default_quality": "auto"}]}
-    panel.set_sources(sources, models)
-    panel.size_combo.setEditText("1536x1024")
-    panel.quality_combo.setEditText("high")
-    panel.set_sources(sources, models)
-    assert panel.size_combo.currentText() == "1536x1024"
-    assert panel.quality_combo.currentText() == "high"
-
-
-def test_history_accepts_database_iso_dates(qapp):
-    panel = HistoryPanel(None)
-    assert panel._record_date({"created_at": "2026-10-12T09:00:00"}) == datetime(2026, 10, 12, 9)
-
-
-def test_data_management_creates_real_initialized_managers(qapp):
-    dialog = SettingsDialog(None)
-    manager = dialog._get_migration_manager()
-    assert manager.history_manager._db is None
-    assert manager.prompt_manager._db is None
 
 
 @pytest.mark.asyncio

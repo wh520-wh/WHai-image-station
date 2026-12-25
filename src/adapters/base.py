@@ -70,6 +70,17 @@ class BaseAdapter(ABC):
         """验证配置是否有效"""
         pass
 
+    async def report_progress(self, task: GenerationTask, current: float, total: float, message: str) -> None:
+        callback = getattr(task, "_progress_callback", None)
+        if callback is None:
+            return
+        try:
+            res = callback(current, total, message)
+            if asyncio.iscoroutine(res):
+                await res
+        except Exception:
+            pass
+
     @abstractmethod
     async def generate(self, task: GenerationTask, config: PlatformConfig) -> GenerationResult:
         """执行图片生成"""

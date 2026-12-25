@@ -24,6 +24,8 @@ def test_custom_options_keep_integer_seed_and_unknown_provider_ranges():
         "params": {"size": "321x199", "quality": "provider-specific", "n": 3, "seed": -123},
         "negative_prompt": "blur",
         "reference_image_path": None,
+        "reference_image_paths": [],
+        "mask_image_path": None,
     }
     assert draft == original
 
@@ -49,6 +51,8 @@ def test_gpt_image_filters_unsupported_inputs_and_preserves_reference(tmp_path):
         "params": {"size": "1280x768", "quality": "high", "n": 3, "output_format": "webp", "background": "transparent"},
         "negative_prompt": "",
         "reference_image_path": str(reference),
+        "reference_image_paths": [str(reference)],
+        "mask_image_path": None,
     }
 
 

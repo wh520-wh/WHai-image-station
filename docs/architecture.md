@@ -7,10 +7,10 @@ WHai Image Station 采用 **共享核心 + 三端入口** 的本地优先架构�
 | 层级 | 模块 | 职责 |
 | --- | --- | --- |
 | 入口层 | `src/main.py` / `src/app.py` | QML 桌面端入口、数据库初始化、旧参考图一次性迁移 |
-| 入口层 | `src/cli/` / `src/cli_main.py` | 零 Qt 依赖的 `whai` CLI、轻量交互式 TUI/REPL、首次配置引导、关键词时间戳本地落盘 |
-| 入口层 | `src/mcp/` | 原生零依赖异步 JSON-RPC 2.0 `stdio` MCP 服务（6 工具）、11 款 AI Agent 一键安装器、主动触发 Skill 模板 |
-| 展示桥接 | `src/desktop.py`、`src/ui/` | Qt 属性/信号/槽（`StudioBridge`）、7 个 QML 页面（创作/作品库/提示词/来源/工具/AI 接入/设置）与共用组件 |
-| 核心业务 | `src/managers/generation_service.py` | CLI 与 MCP 共用的无头生图/修图门面、严格密钥预检、模型健康排序与推荐选型 |
+| 入口层 | `src/cli/` / `src/cli_main.py` | 零 Qt 依赖的 `whai` CLI、轻量交互式 TUI/REPL、实时阶段 Spinner、多图 `@` / `@mask:` 解析、关键词时间戳本地落盘 |
+| 入口层 | `src/mcp/` | 原生零依赖异步 JSON-RPC 2.0 `stdio` MCP 服务（6 工具，支持 `notifications/progress` 阶段心跳与 `notifications/cancelled` 取消）、11 款 AI Agent 一键安装器、主动触发 Skill 模板 |
+| 展示桥接 | `src/desktop.py`、`src/ui/` | Qt 属性/信号/槽（`StudioBridge`）、7 个 QML 页面、内置交互式蒙版画笔（`MaskEditorDialog.qml`）与共用组件 |
+| 核心业务 | `src/managers/generation_service.py` | CLI 与 MCP 共用的无头生图/多图融合/蒙版重绘门面、严格密钥预检、阶段回调与取消持久化、模型健康排序 |
 | 队列与流程 | `src/managers/queue_manager.py`、`task_chain_executor.py` | 桌面端后台并发队列（事件唤醒）、顺序流程执行（暂停/继续/停止） |
 | 节点生态 | `src/managers/discovery_manager.py`、`node_profile_manager.py`、`upload_manager.py` | 只读模型自动发现与连通性探活、脱敏 `whai-node-profile/v1` 导入导出、四类参考图传输与自定义上传 |
 | 协议适配 | `src/adapters/` | OpenAI/New-API 图像、OpenAI 对话生图、Gemini（Interactions & `:generateContent`）、BFL FLUX.2、MiniMax、本地 ComfyUI |

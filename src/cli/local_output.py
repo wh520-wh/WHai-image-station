@@ -198,32 +198,55 @@ def copy_edited_to_dir(
         return "", f"当前目录不可写入（{exc}），处理结果已安全保留在作品库中。"
 
 
-def parse_inline_reference(text: str, *, cwd: Path | None = None) -> tuple[str, str]:
-    """Extract an optional `@path/to/image.png` or `@"my image.png"` inline reference from user input.
+def parse_inline_references(text: str, *, cwd: Path | None = None) -> tuple[str, list[str], str]:
+    """Extract one or more `@path/to/image.png` / `@https://...` references and optional `@mask:path.png`.
 
     Only consumes tokens that resolve to an existing file (or http(s) URL), so normal emails or
     `@mentions` inside prompts remain untouched.
     """
     raw = (text or "").strip()
     if "@" not in raw:
-        return raw, ""
+        return raw, [], ""
     base_dir = cwd or Path.cwd()
 
-    # Match @"quoted path" or @non-whitespace-token preceded by start or whitespace.
-    pattern = re.compile(r'(?:^|(?<=\s))@(?:"([^"]+)"|\'([^\']+)\'|([^\s]+))')
+    pattern = re.compile(r'(?:^|(?<=\s))@(mask:)?(?:"([^"]+)"|\'([^\']+)\'|([^\s]+))', flags=re.IGNORECASE)
+    refs: list[str] = []
+    mask_path = ""
+    spans_to_remove: list[tuple[int, int]] = []
+
     for match in pattern.finditer(raw):
-        candidate = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+        is_mask = bool(match.group(1))
+        candidate = (match.group(2) or match.group(3) or match.group(4) or "").strip()
         if not candidate:
             continue
+        resolved = ""
         if candidate.lower().startswith(("http://", "https://")):
-            cleaned = (raw[: match.start()] + raw[match.end() :]).strip()
-            cleaned = re.sub(r"\s{2,}", " ", cleaned)
-            return cleaned, candidate
-        path_obj = Path(candidate).expanduser()
-        if not path_obj.is_absolute():
-            path_obj = (base_dir / path_obj).resolve()
-        if path_obj.is_file():
-            cleaned = (raw[: match.start()] + raw[match.end() :]).strip()
-            cleaned = re.sub(r"\s{2,}", " ", cleaned)
-            return cleaned, str(path_obj)
-    return raw, ""
+            resolved = candidate
+        else:
+            path_obj = Path(candidate).expanduser()
+            if not path_obj.is_absolute():
+                path_obj = (base_dir / path_obj).resolve()
+            if path_obj.is_file():
+                resolved = str(path_obj)
+        if not resolved:
+            continue
+        spans_to_remove.append((match.start(), match.end()))
+        if is_mask:
+            mask_path = resolved
+        elif resolved not in refs:
+            refs.append(resolved)
+
+    if not spans_to_remove:
+        return raw, [], ""
+
+    cleaned = raw
+    for start, end in reversed(spans_to_remove):
+        cleaned = cleaned[:start] + cleaned[end:]
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned, refs, mask_path
+
+
+def parse_inline_reference(text: str, *, cwd: Path | None = None) -> tuple[str, str]:
+    """Backward-compatible single-reference wrapper around `parse_inline_references`."""
+    cleaned, refs, _ = parse_inline_references(text, cwd=cwd)
+    return cleaned, (refs[0] if refs else "")
