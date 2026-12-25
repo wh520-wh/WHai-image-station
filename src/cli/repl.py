@@ -293,10 +293,26 @@ def _open_path_in_os(path_str: str) -> None:
 def launch_desktop_gui() -> str:
     """Launch WHai desktop GUI detached in background."""
     if getattr(sys, "frozen", False):
-        gui_exe = Path(sys.executable).resolve().parent / ("WHai-image-station.exe" if os.name == "nt" else "WHai-image-station")
-        if not gui_exe.is_file():
-            raise FileNotFoundError(f"未找到桌面端程序：{gui_exe}")
-        cmd = [str(gui_exe)]
+        exe_dir = Path(sys.executable).resolve().parent
+        if sys.platform == "darwin":
+            # Prefer launching the enclosing or sibling macOS .app bundle via `open -a`.
+            app_bundle: Path | None = None
+            if len(exe_dir.parents) >= 2 and exe_dir.parent.parent.suffix == ".app":
+                app_bundle = exe_dir.parent.parent
+            elif (exe_dir / "WHai-image-station.app").is_dir():
+                app_bundle = exe_dir / "WHai-image-station.app"
+            if app_bundle is not None:
+                cmd = ["open", "-a", str(app_bundle)]
+            else:
+                gui_exe = exe_dir / "WHai-image-station"
+                if not gui_exe.is_file():
+                    raise FileNotFoundError(f"未找到桌面端程序：{gui_exe}")
+                cmd = [str(gui_exe)]
+        else:
+            gui_exe = exe_dir / ("WHai-image-station.exe" if os.name == "nt" else "WHai-image-station")
+            if not gui_exe.is_file():
+                raise FileNotFoundError(f"未找到桌面端程序：{gui_exe}")
+            cmd = [str(gui_exe)]
     else:
         if importlib.util.find_spec("PySide6") is None:
             raise RuntimeError(

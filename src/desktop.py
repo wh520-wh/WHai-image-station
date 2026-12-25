@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import shutil
+import sys
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -120,6 +121,20 @@ def system_reduced_motion():
         enabled = ctypes.c_int(1)
         if ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0):
             return not bool(enabled.value)
+    elif sys.platform == "darwin":
+        import subprocess
+
+        try:
+            proc = subprocess.run(
+                ["defaults", "read", "com.apple.universalaccess", "reduceMotion"],
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+            return proc.returncode == 0 and proc.stdout.strip() in ("1", "true", "YES")
+        except Exception:
+            return False
     return False
 
 

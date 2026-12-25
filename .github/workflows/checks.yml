@@ -76,6 +76,41 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  macos-experimental:
+    name: macOS Desktop & CLI (Experimental, arm64)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    env:
+      QT_QPA_PLATFORM: offscreen
+      QT_QUICK_BACKEND: software
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install desktop, dev, and build dependencies
+        run: python -m pip install -e ".[desktop,dev,build]"
+      - name: Run macOS & core headless tests
+        run: |
+          pytest -q tests/test_macos_compat.py tests/test_cli_mcp_and_installer.py tests/test_interactive_cli.py tests/test_node_health_and_preflight.py tests/test_v21_features.py
+      - name: Build macOS .app bundle
+        run: python build.py
+      - name: Smoke test packaged macOS .app and whai CLI
+        run: |
+          SMOKE_DIR="${RUNNER_TEMP}/whai-macos-smoke"
+          rm -rf "${SMOKE_DIR}"
+          APP_BIN="dist/WHai-image-station.app/Contents/MacOS/WHai-image-station"
+          CLI_BIN="dist/WHai-image-station.app/Contents/MacOS/whai"
+          test -x "${APP_BIN}"
+          test -x "${CLI_BIN}"
+          "${APP_BIN}" "--smoke-test=${SMOKE_DIR}"
+          cat "${SMOKE_DIR}/report.json"
+          python -c "import json; r=json.load(open('${SMOKE_DIR}/report.json')); assert r['ready'] and r['icon_loaded'] and r['tools_checked'] and r['batch_tools_checked'] and r['crop_checked'] and r['rotation_checked'] and r['storage_checked'] and len(r['warnings'])==0, r"
+          "${CLI_BIN}" --help >/dev/null
+          "${CLI_BIN}" --json --db "${SMOKE_DIR}/cli-smoke.db" mcp doctor
+          "${APP_BIN}" "--smoke-test=${SMOKE_DIR}"
+          python -c "import json; r=json.load(open('${SMOKE_DIR}/report.json')); assert r['restored_batch_count']==2, r"
+
   cli-linux:
     name: Lightweight CLI & MCP (Linux, zero Qt)
     runs-on: ubuntu-latest
@@ -94,4 +129,4 @@ jobs:
           python -c "import importlib.util; assert importlib.util.find_spec('PySide6') is None"
           whai --help
           whai --json --db /tmp/whai-linux-smoke.db mcp doctor
-          pytest -q tests/test_cli_mcp_and_installer.py tests/test_interactive_cli.py tests/test_node_health_and_preflight.py tests/test_v21_features.py
+          pytest -q tests/test_macos_compat.py tests/test_cli_mcp_and_installer.py tests/test_interactive_cli.py tests/test_node_health_and_preflight.py tests/test_v21_features.py

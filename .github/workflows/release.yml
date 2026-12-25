@@ -14,8 +14,8 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release-windows:
-    name: Build & Publish Windows Portable Bundle
+  build-windows:
+    name: Build Windows Portable Bundle (x64)
     runs-on: windows-latest
     timeout-minutes: 25
     defaults:
@@ -34,7 +34,6 @@ jobs:
           $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') { '${{ inputs.tag }}' } else { '${{ github.ref_name }}' }
           if (-not $tag) { throw 'Release tag could not be resolved.' }
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "Building release for tag: $tag"
       - name: Install dependencies
         run: python -m pip install -e ".[desktop,dev,build]"
       - name: Lint, typecheck, and run offline tests
@@ -64,26 +63,84 @@ jobs:
           }
       - name: Package portable ZIP and SHA256 checksum
         run: |
+          New-Item -ItemType Directory -Force -Path 'release-assets' | Out-Null
           $zipName = "WHai-image-station-$($env:RELEASE_TAG)-win-x64.zip"
-          $zipPath = Join-Path 'dist' $zipName
-          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          $zipPath = Join-Path 'release-assets' $zipName
           Compress-Archive -Path 'dist/WHai-image-station' -DestinationPath $zipPath -CompressionLevel Optimal
           $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $sumPath = Join-Path 'dist' "WHai-image-station-$($env:RELEASE_TAG)-win-x64.sha256"
-          "$hash  $zipName" | Set-Content -Path $sumPath -Encoding ascii
-          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "SUM_PATH=$sumPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Get-Item $zipPath, $sumPath | Select-Object Name, Length
-      - name: Create or update GitHub Release and upload assets
+          "$hash  $zipName" | Set-Content -Path (Join-Path 'release-assets' "WHai-image-station-$($env:RELEASE_TAG)-win-x64.sha256") -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-assets/*
+
+  build-macos:
+    name: Build macOS App Bundle (Experimental, arm64)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    env:
+      QT_QPA_PLATFORM: offscreen
+      QT_QUICK_BACKEND: software
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Resolve release tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+      - name: Install dependencies
+        run: python -m pip install -e ".[desktop,dev,build]"
+      - name: Run macOS compatibility tests
+        run: pytest -q tests/test_macos_compat.py tests/test_cli_mcp_and_installer.py tests/test_v21_features.py
+      - name: Build macOS .app bundle
+        run: python build.py
+      - name: Smoke test packaged macOS .app & whai CLI
+        run: |
+          SMOKE_DIR="${RUNNER_TEMP}/whai-macos-release-smoke"
+          rm -rf "${SMOKE_DIR}"
+          "dist/WHai-image-station.app/Contents/MacOS/WHai-image-station" "--smoke-test=${SMOKE_DIR}"
+          "dist/WHai-image-station.app/Contents/MacOS/whai" --json --db "${SMOKE_DIR}/cli.db" mcp doctor
+      - name: Package macOS ZIP (preserving .app symlinks & permissions) and SHA256
+        run: |
+          mkdir -p release-assets
+          ZIP_NAME="WHai-image-station-${RELEASE_TAG}-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent "dist/WHai-image-station.app" "release-assets/${ZIP_NAME}"
+          (cd release-assets && shasum -a 256 "${ZIP_NAME}" > "WHai-image-station-${RELEASE_TAG}-macos-arm64.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: release-assets/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: downloaded-assets
+          merge-multiple: true
+      - name: Create or update GitHub Release with Windows + macOS assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = $env:RELEASE_TAG
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $env:ZIP_PATH $env:SUM_PATH --clobber
-          } else {
-            gh release create $tag $env:ZIP_PATH $env:SUM_PATH `
-              --title "WHai Image Station $tag" `
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          ls -lh downloaded-assets/
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" downloaded-assets/* --clobber
+          else
+            gh release create "${TAG}" downloaded-assets/* \
+              --title "WHai Image Station ${TAG}" \
               --generate-notes
-          }
+          fi

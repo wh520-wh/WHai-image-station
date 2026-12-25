@@ -14,5 +14,5 @@ QtObject {
     readonly property color accentWash: dark ? "#2B4033" : "#E5EFE6"
     readonly property color accentText: dark ? "#14281C" : "#FFFFFF"
     readonly property color danger: dark ? "#FFAFA3" : "#AC3E32"
-    readonly property string font: Qt.platform.os === "windows" ? "Microsoft YaHei UI" : "sans-serif"
+    readonly property string font: Qt.platform.os === "windows" ? "Microsoft YaHei UI" : Qt.platform.os === "osx" ? "PingFang SC" : "sans-serif"
 }

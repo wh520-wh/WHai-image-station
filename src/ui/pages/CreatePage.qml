@@ -513,7 +513,7 @@ Item {
                 }
             }
             Caption {
-                text: "Ctrl + Enter 提交 · 图片会自动保存到本地"
+                text: (Qt.platform.os === "osx" ? "⌘ + Enter 提交" : "Ctrl + Enter 提交") + " · 图片会自动保存到本地"
                 Layout.bottomMargin: 14
             }
         }

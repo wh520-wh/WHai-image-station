@@ -4,7 +4,9 @@
 
 **简体中文** | [English](README_EN.md)
 
-本地优先的 AI 图像生成与处理统一工作站：**QML / Qt Quick 桌面端** + **`whai` 命令行工具** + **原生零依赖 MCP 服务**。三端共享同一份 SQLite 数据库、加密密钥与本地作品库，既适合个人批量创作，也能一键接入常用 AI Agent 成为统一出图后端。支持 Windows 10/11（CLI 与 MCP 兼容跨平台 Python 3.10+）。
+本地优先的 AI 图像生成与处理统一工作站：**QML / Qt Quick 桌面端** + **`whai` 命令行工具** + **原生零依赖 MCP 服务**。三端共享同一份 SQLite 数据库、加密密钥与本地作品库，既适合个人批量创作，也能一键接入常用 AI Agent 成为统一出图后端。主力支持 Windows 10/11，同时提供 **macOS 实验性适配（Apple Silicon `.app` + 跨平台 CLI/MCP）** 与 Linux 零 Qt CLI/MCP。
+
+> **macOS 实验性支持说明**：作者目前没有 macOS 实机或虚拟机环境，无法进行真实桌面交互测试。macOS 适配（`.app` 打包、字体/快捷键、Claude Desktop / VS Code 路径、`~/.zshrc` PATH 注册与 `open -a` 启动）已通过 GitHub Actions `macos-latest` 云端构建与离屏冒烟检查，但**仍可能存在未知兼容问题或不稳定情况**，欢迎 macOS 用户反馈 Issue 或 PR。
 
 ## 核心特性
 
@@ -30,11 +32,21 @@ pip install -e .
 
 - **完整安装（含 QML 桌面端 + CLI + MCP）**：
 
-Windows 可直接下载 [GitHub Releases](https://github.com/wh520-wh/WHai-image-station/releases) 绿色便携包（含 `WHai-image-station.exe` 与 `whai.exe`），或从源码安装桌面扩展：
+  - **Windows**：直接下载 [GitHub Releases](https://github.com/wh520-wh/WHai-image-station/releases) 中的 `WHai-image-station-*-win-x64.zip` 绿色便携包（含 `WHai-image-station.exe` 与 `whai.exe`），或从源码运行：
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[desktop]"
+```
+
+  - **macOS（实验性，未经过实机验证，可能不稳定）**：
+    - 可从 [GitHub Releases](https://github.com/wh520-wh/WHai-image-station/releases) 下载 `WHai-image-station-*-macos-arm64.zip` 解压得到 `WHai-image-station.app`（因未做 Apple Developer 签名，首次打开若提示“已损坏/无法验证开发者”，可在终端执行 `xattr -cr /path/to/WHai-image-station.app` 后再打开；内置 CLI 位于 `WHai-image-station.app/Contents/MacOS/whai`，运行一次 `install-cli` 即可自动写入 `~/.zshrc` PATH）。
+    - 或从源码直接启动（项目根目录提供 `chmod +x start.sh && ./start.sh`）：
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e ".[desktop]"
+.venv/bin/python -m src.main
 ```
 
 ### 2. 启动桌面端或命令行

@@ -156,13 +156,13 @@ def _default_home() -> Path:
 
 
 def _default_appdata(home: Path) -> Path:
+    if sys.platform == "darwin":
+        return home / "Library" / "Application Support"
     if os.name == "nt":
         env = os.environ.get("APPDATA")
         if env:
             return Path(env)
         return home / "AppData" / "Roaming"
-    if sys.platform == "darwin":
-        return home / "Library" / "Application Support"
     return Path(os.environ.get("XDG_CONFIG_HOME") or (home / ".config"))
 
 
@@ -190,7 +190,12 @@ def resolve_mcp_runtime(*, client_id: str = "", db_path: str | None = None) -> d
 
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
-        cli_exe = exe_dir / ("whai.exe" if os.name == "nt" else "whai")
+        cli_name = "whai.exe" if (os.name == "nt" and sys.platform != "darwin") else "whai"
+        candidates = [exe_dir / cli_name]
+        # Inside a macOS .app bundle (Contents/MacOS/WHai-image-station), also check sibling next to .app.
+        if sys.platform == "darwin" and len(exe_dir.parents) >= 3 and exe_dir.parent.parent.suffix == ".app":
+            candidates.append(exe_dir.parents[2] / cli_name)
+        cli_exe = next((c for c in candidates if c.is_file()), candidates[0])
         if not cli_exe.is_file():
             raise FileNotFoundError(
                 f"未找到控制台入口 {cli_exe.name}（{cli_exe}）。"
@@ -312,6 +317,61 @@ def _write_windows_user_path(new_path: str) -> None:
         pass
 
 
+_POSIX_PATH_MARKER = "# WHai Image Station CLI"
+
+
+def _posix_rc_candidates(home: Path, *, platform_name: str | None = None) -> list[Path]:
+    plat = platform_name or sys.platform
+    if plat == "darwin":
+        # macOS defaults to zsh since Catalina; also update existing bash profile if present.
+        candidates = [home / ".zshrc"]
+        for extra in (home / ".zprofile", home / ".bash_profile", home / ".bashrc"):
+            if extra.is_file():
+                candidates.append(extra)
+        return candidates
+    candidates = []
+    for rc in (home / ".zshrc", home / ".bashrc", home / ".profile"):
+        if rc.is_file():
+            candidates.append(rc)
+    return candidates or [home / ".bashrc"]
+
+
+def _posix_rc_has_bin_dir(rc_paths: list[Path], bin_dir: str) -> bool:
+    for rc in rc_paths:
+        if not rc.is_file():
+            continue
+        try:
+            text = rc.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if bin_dir in text or "$HOME/.imageMaker/bin" in text:
+            return True
+    return False
+
+
+def _ensure_posix_rc_path(home: Path, bin_dir: str, *, platform_name: str | None = None) -> list[str]:
+    export_line = f'export PATH="{bin_dir}:$PATH"'
+    rc_paths = _posix_rc_candidates(home, platform_name=platform_name)
+    updated: list[str] = []
+    for rc in rc_paths:
+        existing = ""
+        if rc.is_file():
+            try:
+                existing = rc.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if bin_dir in existing or "$HOME/.imageMaker/bin" in existing:
+                continue
+        prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+        block = f"{prefix}\n{_POSIX_PATH_MARKER}\n{export_line}\n"
+        try:
+            _atomic_write_text(rc, existing + block)
+            updated.append(str(rc))
+        except OSError:
+            continue
+    return updated
+
+
 def get_cli_path_status(*, home_dir: Path | None = None) -> dict[str, Any]:
     """Check whether `~/.imageMaker/bin` shim exists and is registered on PATH."""
     home = home_dir or _default_home()
@@ -325,7 +385,10 @@ def get_cli_path_status(*, home_dir: Path | None = None) -> dict[str, Any]:
         if os.name == "nt" and home_dir is None
         else []
     )
-    in_path = target_norm in process_entries or target_norm in user_entries
+    rc_registered = (
+        _posix_rc_has_bin_dir(_posix_rc_candidates(home), str(bin_dir)) if os.name != "nt" else False
+    )
+    in_path = target_norm in process_entries or target_norm in user_entries or rc_registered
     return {
         "bin_dir": str(bin_dir),
         "shim_path": str(shim),
@@ -370,15 +433,30 @@ def install_cli_to_path(*, home_dir: Path | None = None, update_env: bool = True
             "message": f"已将 {bin_dir} 注册到用户 PATH！新开 CMD / PowerShell 在任意目录输入 `whai` 即可使用。",
         }
 
-    # POSIX: keep `~/.imageMaker/bin/whai` ready and report shell rc export line.
+    # POSIX (macOS / Linux): generate executable shim and optionally append export to shell rc files.
     export_line = f'export PATH="{bin_dir}:$PATH"'
+    rc_candidates = _posix_rc_candidates(home)
+    already = target_norm in [
+        _normalize_path_entry(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p.strip()
+    ] or _posix_rc_has_bin_dir(rc_candidates, bin_dir)
+    updated_files: list[str] = []
+    if update_env and not already:
+        updated_files = _ensure_posix_rc_path(home, bin_dir)
+    if updated_files:
+        joined = ", ".join(updated_files)
+        msg = f"已生成启动器 {shim_path} 并写入 PATH 到 {joined}。新开终端（或执行 `source {updated_files[0]}`）即可在任意目录运行 `whai`。"
+    elif already:
+        msg = f"启动器已刷新，{bin_dir} 已在 PATH 中，任意目录可直接运行 `whai`。"
+    else:
+        msg = f"已生成启动器 {shim_path}。若尚未加入 PATH，请将 `{export_line}` 加入 ~/.zshrc 或 ~/.bashrc。"
     return {
         "success": True,
         "shim_path": shim_path,
         "bin_dir": bin_dir,
-        "already_in_path": target_norm in [_normalize_path_entry(p) for p in os.environ.get("PATH", "").split(os.pathsep)],
+        "already_in_path": already,
+        "updated_rc_files": updated_files,
         "export_line": export_line,
-        "message": f"已生成启动器 {shim_path}。若尚未加入 PATH，请将 `{export_line}` 加入 ~/.bashrc 或 ~/.zshrc。",
+        "message": msg,
     }
 
 

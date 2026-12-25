@@ -42,11 +42,12 @@ Windows 打包采用单 spec 双入口（`WHai-image-station.exe` GUI + `whai.ex
 .\.venv\Scripts\python.exe build.py
 ```
 
-`.github/workflows/checks.yml` 在每次 Push / PR 上执行两个任务：
+`.github/workflows/checks.yml` 在每次 Push / PR 上执行三个任务：
 1. **Windows 完整检查（`offline`）**：`ruff`、`pyright`、离屏全量 `pytest -q`、`python build.py` 构建便携目录，以及 7 页打包冒烟与 `whai.exe mcp doctor`。
-2. **Linux 无 Qt 检查（`cli-linux`）**：仅执行 `pip install .`（确认未安装 `PySide6`），验证 `whai --help`、`whai mcp doctor` 与无头核心测试全部通过。
+2. **macOS 实验性检查（`macos-experimental`）**：在 `macos-latest`（Apple Silicon）上运行跨平台/macOS 测试、`python build.py` 构建 `WHai-image-station.app`，并执行离屏打包冒烟与 `whai mcp doctor`。
+3. **Linux 无 Qt 检查（`cli-linux`）**：仅执行 `pip install .`（确认未安装 `PySide6`），验证 `whai --help`、`whai mcp doctor` 与无头核心测试全部通过。
 
-`.github/workflows/release.yml` 在推送 `v*` Tag（或手动 `workflow_dispatch`）时自动运行测试、打包、双 EXE 冒烟并生成 ZIP + SHA256 校验文件上传至 GitHub Releases。
+`.github/workflows/release.yml` 在推送 `v*` Tag（或手动 `workflow_dispatch`）时并行构建 Windows 与 macOS（实验性）便携包，冒烟通过后自动上传 ZIP + SHA256 至 GitHub Releases。
 
 离线性能基线脚本为 `python tools/benchmark.py --output .imageMaker/performance.json`，口径与记录见 [performance-baseline.md](performance-baseline.md)。
 

@@ -4,7 +4,9 @@
 
 [简体中文](README.md) | **English**
 
-A local-first unified AI image generation and processing hub combining a **QML / Qt Quick desktop studio**, the **`whai` CLI**, and a **zero-dependency native stdio MCP server**. All three share one SQLite WAL database, encrypted credentials, and local gallery — built both for visual batch creation and as a one-click image backend for AI coding agents. Supports Windows 10/11 (CLI & MCP run cross-platform on Python 3.10+).
+A local-first unified AI image generation and processing hub combining a **QML / Qt Quick desktop studio**, the **`whai` CLI**, and a **zero-dependency native stdio MCP server**. All three share one SQLite WAL database, encrypted credentials, and local gallery — built both for visual batch creation and as a one-click image backend for AI coding agents. Primarily tested on Windows 10/11, with **experimental macOS support (Apple Silicon `.app` + CLI/MCP)** and zero-Qt Linux CLI/MCP.
+
+> **Experimental macOS Support Notice**: The author does not have access to a physical Mac or macOS VM for interactive testing. macOS support (`.app` bundling, PingFang SC font, `⌘+Enter` hints, `~/Library/Application Support` agent paths, `~/.zshrc` PATH registration, and `open -a` launching) is verified via GitHub Actions `macos-latest` builds and offscreen smoke tests, **but may still be unstable on real macOS machines**. Issues and PRs from macOS users are welcome.
 
 ## Key Features
 
@@ -30,11 +32,21 @@ pip install -e .
 
 - **Full Install (QML Desktop Studio + CLI + MCP)**:
 
-On Windows, download the portable bundle from [GitHub Releases](https://github.com/wh520-wh/WHai-image-station/releases) (`WHai-image-station.exe` + `whai.exe`), or install from source with the `desktop` extra:
+  - **Windows**: Download `WHai-image-station-*-win-x64.zip` from [GitHub Releases](https://github.com/wh520-wh/WHai-image-station/releases) (`WHai-image-station.exe` + `whai.exe`), or install from source:
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[desktop]"
+```
+
+  - **macOS (Experimental — untested on real Mac hardware, may be unstable)**:
+    - Download `WHai-image-station-*-macos-arm64.zip` from [GitHub Releases](https://github.com/wh520-wh/WHai-image-station/releases) to extract `WHai-image-station.app`. Because the bundle is not notarized with an Apple Developer certificate, run `xattr -cr /path/to/WHai-image-station.app` before first launch if Gatekeeper blocks it. The bundled CLI lives at `WHai-image-station.app/Contents/MacOS/whai` (run `install-cli` once to register it in `~/.zshrc`).
+    - Or run from source (`chmod +x start.sh && ./start.sh`):
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e ".[desktop]"
+.venv/bin/python -m src.main
 ```
 
 ### 2. Launch Desktop Studio or CLI

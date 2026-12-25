@@ -11,7 +11,8 @@
   - 顶部栏新增当前活动模型与健康灯胶囊（点击直达来源页），支持 `Ctrl+1`~`Ctrl+7` 快捷键切页；创作页与来源页展示直观的密钥/地址异常提醒与一键连通性测试；作品库卡片新增悬停快捷操作栏（复用参数 / 加入参考图）。
 - **MCP `notifications/progress` 阶段心跳与 `notifications/cancelled` 取消支持**：原生 stdio MCP 服务在生图长任务期间推送真实阶段进度与定时心跳，防止客户端超时；支持并发调度下即时响应 `notifications/cancelled` 中止进行中请求、不回传响应并将历史记录记为 `CANCELLED`。
 - **CLI 实时阶段 Spinner 与耗时显示**：交互式 REPL 与命令行生图新增终端动态进度指示（预检 → 准备/上传参考图 → 调用/轮询 → 下载保存）与实时耗时计数，支持 `Ctrl+C` 干净中止而不退出 REPL；新增多图 `/ref` 管理、`/mask` 指令以及行内 `@图1.png @图2.png @mask:蒙版.png` 解析。
-- **轻量 CLI 跨平台分发与 GitHub Actions 自动发版**：将 `PySide6` 拆入 optional dependency（`pip install "whai-image-station[desktop]"`），默认核心包零 Qt 依赖即可在 Windows / macOS / Linux 安装 `whai` CLI + MCP；CI 新增 Linux 无 Qt 验证任务，并新增 `.github/workflows/release.yml` 实现推 `v*` Tag 自动测试、打包、冒烟与发布 Release + SHA256。
+- **轻量 CLI 跨平台分发与 GitHub Actions 自动发版**：将 `PySide6` 拆入 optional dependency（`pip install "whai-image-station[desktop]"`），默认核心包零 Qt 依赖即可在 Windows / macOS / Linux 安装 `whai` CLI + MCP；CI 新增 Linux 无 Qt 验证与 macOS（实验性）构建冒烟任务，`.github/workflows/release.yml` 自动打包 Windows + macOS 产物并上传 Release + SHA256。
+- **macOS 实验性适配（未经过实机验证，可能不稳定）**：新增 `app.icns` 图标生成与 PyInstaller `.app` Bundle 打包（内置共享框架的 `WHai-image-station` GUI 与 `whai` CLI）、`start.sh` 启动脚本、`PingFang SC` 字体与 `⌘ + Enter` 快捷键提示、系统“减少动态效果”读取、`open -a` 唤起桌面端，以及 `whai install-cli` 自动幂等写入 `~/.zshrc` / `~/.bash_profile` PATH。
 
 ### 移除与瘦身
 - 彻底移除遗留旧版 QWidgets 双轨代码（`src/widgets/`、`--widgets` 分支及对应旧测试），全面聚焦 QML / Qt Quick 桌面端与零 Qt CLI/MCP 架构。

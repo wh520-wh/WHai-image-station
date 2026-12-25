@@ -19,7 +19,8 @@ from src.managers.reference_manager import migrate_references
 
 
 def _default_app_font() -> QFont:
-    font = QFont("Microsoft YaHei UI" if os.name == "nt" else "Sans Serif")
+    family = "Microsoft YaHei UI" if os.name == "nt" else ("PingFang SC" if sys.platform == "darwin" else "Sans Serif")
+    font = QFont(family)
     font.setPixelSize(13)
     return font
 
@@ -29,7 +30,8 @@ class ImageMakerApp(QApplication):
         super().__init__(argv)
         self.setApplicationName(constants.APP_NAME)
         self.setApplicationVersion(constants.APP_VERSION)
-        self.setWindowIcon(QIcon(str(Path(__file__).parent / "ui" / "assets" / "app.ico")))
+        icon_file = "app.ico" if os.name == "nt" else "logo.png"
+        self.setWindowIcon(QIcon(str(Path(__file__).parent / "ui" / "assets" / icon_file)))
         self.setFont(_default_app_font())
 
         self._db: database.Database | None = None

@@ -1,11 +1,22 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 import os
+import sys
 
 src_dir = os.path.dirname(os.path.abspath(SPEC))
 src_path = os.path.join(src_dir, 'src')
+is_macos = sys.platform == 'darwin'
+is_windows = os.name == 'nt'
 console_build = os.environ.get('WHAI_CONSOLE_BUILD') == '1'
 application_name = 'WHai-image-station-debug' if console_build else 'WHai-image-station'
+
+if is_windows:
+    app_icon = os.path.join(src_path, 'ui', 'assets', 'app.ico')
+elif is_macos:
+    icns_path = os.path.join(src_path, 'ui', 'assets', 'app.icns')
+    app_icon = icns_path if os.path.isfile(icns_path) else os.path.join(src_path, 'ui', 'assets', 'logo.png')
+else:
+    app_icon = os.path.join(src_path, 'ui', 'assets', 'logo.png')
 
 _COMMON_EXCLUDES = [
     'setuptools',
@@ -91,7 +102,7 @@ def _keep_qt_data(entry):
 
 gui_a.datas = [entry for entry in gui_a.datas if _keep_qt_data(entry)]
 
-if os.name == 'nt':
+if is_windows:
     # Qt uses the Windows ICU ABI; a different ICU on PATH breaks QtCore loading.
     for analysis in (gui_a, cli_a):
         analysis.binaries = [
@@ -109,7 +120,7 @@ gui_exe = EXE(
     [],
     exclude_binaries=True,
     name=application_name,
-    icon=os.path.join(src_path, 'ui', 'assets', 'app.ico'),
+    icon=app_icon,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -130,7 +141,7 @@ cli_exe = EXE(
     [],
     exclude_binaries=True,
     name='whai',
-    icon=os.path.join(src_path, 'ui', 'assets', 'app.ico'),
+    icon=app_icon if is_windows else None,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -156,3 +167,19 @@ collect = COLLECT(
     upx=False,
     name=application_name,
 )
+
+if is_macos:
+    app = BUNDLE(
+        collect,
+        name=f'{application_name}.app',
+        icon=app_icon,
+        bundle_identifier='com.whai.image-station',
+        info_plist={
+            'CFBundleName': 'WHai Image Station',
+            'CFBundleDisplayName': 'WHai Image Station',
+            'CFBundleShortVersionString': '2.1.0',
+            'CFBundleVersion': '2.1.0',
+            'NSHighResolutionCapable': True,
+            'LSMinimumSystemVersion': '12.0',
+        },
+    )
